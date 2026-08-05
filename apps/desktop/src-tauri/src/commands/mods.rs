@@ -15,8 +15,10 @@ use super::downloads::get_download_manager;
 use super::fonts::{apply_font_cleanup, prepare_font_cleanup};
 use super::state::MANAGER;
 use crate::download_manager::{DownloadFileDto, DownloadTask};
+use crate::mod_manager::manager::StagedUpdate;
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["gamebanana.com", "deadlockmods.app"];
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn sanitize_archive_name(name: &str) -> Result<String, Error> {
   if name.is_empty() {
@@ -292,138 +294,11 @@ pub async fn batch_update_mods(
   for (index, mod_data) in mods.iter().enumerate() {
     let progress_pct = (index as f64 / total_mods as f64) * 100.0;
 
-    app_handle
-      .emit(
-        "batch-update-progress",
-        BatchUpdateProgressEvent {
-          current_step: "cleaning".to_string(),
-          current_mod_index: index,
-          total_mods,
-          current_mod_name: mod_data.mod_name.clone(),
-          overall_progress: progress_pct,
-        },
-      )
-      .ok();
-
-    let addons_path_for_profile = if profile_folder.is_empty() {
-      addons_path.clone()
+    let profile_folder_arg = if profile_folder.is_empty() {
+      None
     } else {
-      addons_path.join(&profile_folder)
+      Some(profile_folder.clone())
     };
-
-    let vpk_manager = crate::mod_manager::vpk_manager::VpkManager::new();
-    let cleanup_result = vpk_manager
-      .find_prefixed_vpks(&addons_path_for_profile, &mod_data.mod_id)
-      .and_then(|old_vpks| {
-        for vpk in &old_vpks {
-          let vpk_path = addons_path_for_profile.join(vpk);
-          if vpk_path.exists() {
-            std::fs::remove_file(&vpk_path)?;
-            log::info!("Removed old prefixed VPK: {:?}", vpk_path);
-          }
-        }
-        Ok(old_vpks.len())
-      });
-
-    match cleanup_result {
-      Ok(count) => log::info!("Removed {} old VPKs for mod {}", count, mod_data.mod_id),
-      Err(e) => {
-        log::error!(
-          "Failed to remove old VPKs for mod {}: {:?}",
-          mod_data.mod_id,
-          e
-        );
-        failed.push((
-          mod_data.mod_id.clone(),
-          format!("Failed to remove old VPKs: {:?}", e),
-        ));
-        continue;
-      }
-    }
-
-    let installed_vpk_cleanup_result: Result<usize, Error> = {
-      let mut mod_manager = MANAGER.lock().unwrap();
-      if let Some(existing_mod) = mod_manager
-        .get_mod_repository()
-        .get_mod(&mod_data.mod_id)
-        .cloned()
-      {
-        let mut removed_count = 0;
-        for vpk in &existing_mod.installed_vpks {
-          let vpk_path = addons_path_for_profile.join(vpk);
-          if vpk_path.exists() {
-            if let Err(e) = std::fs::remove_file(&vpk_path) {
-              log::error!("Failed to remove installed VPK {:?}: {:?}", vpk_path, e);
-            } else {
-              log::info!("Removed old installed VPK: {:?}", vpk_path);
-              removed_count += 1;
-            }
-          }
-        }
-        mod_manager
-          .get_mod_repository_mut()
-          .remove_mod(&mod_data.mod_id);
-        Ok(removed_count)
-      } else {
-        Ok(0)
-      }
-    };
-
-    let repo_cleanup_count = match installed_vpk_cleanup_result {
-      Ok(count) if count > 0 => {
-        log::info!(
-          "Removed {} currently installed VPKs for mod {}",
-          count,
-          mod_data.mod_id
-        );
-        count
-      }
-      Ok(_) => {
-        log::debug!(
-          "No currently installed VPKs to remove for mod {}",
-          mod_data.mod_id
-        );
-        0
-      }
-      Err(e) => {
-        log::warn!(
-          "Error during installed VPK cleanup for mod {}: {:?}",
-          mod_data.mod_id,
-          e
-        );
-        0
-      }
-    };
-
-    let prefixed_cleanup_count = cleanup_result.unwrap_or(0);
-    if prefixed_cleanup_count == 0
-      && repo_cleanup_count == 0
-      && !mod_data.installed_vpks.is_empty()
-    {
-      log::info!(
-        "Using frontend-provided VPK list for cleanup of mod {} ({} VPKs)",
-        mod_data.mod_id,
-        mod_data.installed_vpks.len()
-      );
-      for vpk in &mod_data.installed_vpks {
-        let vpk_filename = std::path::Path::new(vpk)
-          .file_name()
-          .map(|f| f.to_string_lossy().to_string())
-          .unwrap_or_else(|| vpk.clone());
-        let vpk_path = addons_path_for_profile.join(&vpk_filename);
-        if vpk_path.exists() {
-          if let Err(e) = std::fs::remove_file(&vpk_path) {
-            log::error!(
-              "Failed to remove frontend-provided VPK {:?}: {:?}",
-              vpk_path,
-              e
-            );
-          } else {
-            log::info!("Removed frontend-provided installed VPK: {:?}", vpk_path);
-          }
-        }
-      }
-    }
 
     app_handle
       .emit(
@@ -448,102 +323,51 @@ pub async fn batch_update_mods(
       mod_id: mod_data.mod_id.clone(),
       files: mod_data.download_files.clone(),
       target_dir,
-      profile_folder: if profile_folder.is_empty() {
-        None
-      } else {
-        Some(profile_folder.clone())
-      },
+      profile_folder: profile_folder_arg.clone(),
       is_profile_import: false,
       file_tree: mod_data.file_tree.clone(),
+      stage_only: true,
+      completion: None,
     };
 
     let manager = get_download_manager(app_handle.clone()).await;
-    manager.queue_download(task).await?;
+    let download_result =
+      match tokio::time::timeout(DOWNLOAD_TIMEOUT, manager.download_to_completion(task)).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::DownloadFailed(format!(
+          "Download timed out after {} seconds",
+          DOWNLOAD_TIMEOUT.as_secs()
+        ))),
+      };
 
-    let mut download_complete = false;
-    let mut download_error: Option<String> = None;
-    let start_time = std::time::Instant::now();
-    let timeout_duration = std::time::Duration::from_secs(600);
-
-    while !download_complete && start_time.elapsed() < timeout_duration {
-      tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-      match manager.get_download_status(&mod_data.mod_id).await {
-        Ok(Some(status)) => {
-          if status.status == "downloading" {
-            continue;
-          }
-          download_complete = true;
-        }
-        Ok(None) => {
-          download_complete = true;
-        }
-        Err(e) => {
-          download_error = Some(format!("Failed to check download status: {:?}", e));
-          break;
-        }
+    let staged = match download_result {
+      Ok(outcome) => outcome.staged_vpks,
+      Err(e) => {
+        log::error!("Download failed for mod {}: {e}", mod_data.mod_id);
+        failed.push((mod_data.mod_id.clone(), e.to_string()));
+        continue;
       }
-    }
+    };
 
-    if !download_complete || download_error.is_some() {
-      let err_msg = download_error.unwrap_or_else(|| "Download timeout".to_string());
-      log::error!("Download failed for mod {}: {}", mod_data.mod_id, err_msg);
-      failed.push((mod_data.mod_id.clone(), err_msg));
-      continue;
-    }
-
-    let mut vpks_found = false;
-    let max_retries = 10;
-    let mut retry_delay_ms = 100;
-
-    for attempt in 0..max_retries {
-      match vpk_manager.find_prefixed_vpks(&addons_path_for_profile, &mod_data.mod_id) {
-        Ok(vpks) if !vpks.is_empty() => {
-          log::info!(
-            "Download completed for mod: {} (found {} VPKs after {} attempts)",
-            mod_data.mod_id,
-            vpks.len(),
-            attempt + 1
-          );
-          vpks_found = true;
-          break;
-        }
-        Ok(_) => {
-          if attempt < max_retries - 1 {
-            log::debug!(
-              "VPKs not found yet for mod {} (attempt {}/{}), waiting {}ms",
-              mod_data.mod_id,
-              attempt + 1,
-              max_retries,
-              retry_delay_ms
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
-            retry_delay_ms = std::cmp::min(retry_delay_ms * 2, 1000);
-          }
-        }
-        Err(e) => {
-          log::error!("Failed to check VPKs for mod {}: {:?}", mod_data.mod_id, e);
-          failed.push((
-            mod_data.mod_id.clone(),
-            format!("Failed to verify download: {:?}", e),
-          ));
-          break;
-        }
+    let validation = {
+      let mod_manager = MANAGER.lock().unwrap();
+      let result = mod_manager.validate_staged_update(
+        profile_folder_arg.as_deref(),
+        &mod_data.mod_id,
+        &staged,
+      );
+      if result.is_err() {
+        mod_manager.discard_staged_update(profile_folder_arg.as_deref(), &mod_data.mod_id, &staged);
       }
-    }
+      result
+    };
 
-    if !vpks_found {
-      if !failed.iter().any(|(id, _)| id == &mod_data.mod_id) {
-        log::error!(
-          "Download completed but no VPKs found for mod: {} after {} retries",
-          mod_data.mod_id,
-          max_retries
-        );
-        failed.push((
-          mod_data.mod_id.clone(),
-          "Download completed but no VPKs found".to_string(),
-        ));
-      }
+    if let Err(e) = validation {
+      log::error!(
+        "Staged update for mod {} failed validation: {e}",
+        mod_data.mod_id
+      );
+      failed.push((mod_data.mod_id.clone(), e.to_string()));
       continue;
     }
 
@@ -562,41 +386,37 @@ pub async fn batch_update_mods(
 
     let install_result = {
       let mut mod_manager = MANAGER.lock().unwrap();
-      let deadlock_mod = Mod {
-        id: mod_data.mod_id.clone(),
-        name: mod_data.mod_name.clone(),
-        is_map: mod_data.is_map,
-        installed_vpks: Vec::new(),
-        file_tree: mod_data.file_tree.clone(),
-        install_order: None,
-        original_vpk_names: Vec::new(),
-      };
-
-      mod_manager.install_mod(
-        deadlock_mod,
-        if profile_folder.is_empty() {
-          None
-        } else {
-          Some(profile_folder.clone())
+      let result = mod_manager.apply_staged_update(
+        StagedUpdate {
+          mod_id: &mod_data.mod_id,
+          mod_name: &mod_data.mod_name,
+          is_map: mod_data.is_map,
+          previous_file_tree: mod_data.file_tree.as_ref(),
+          frontend_vpks: &mod_data.installed_vpks,
+          staged: &staged,
         },
-      )
+        profile_folder_arg.clone(),
+      );
+      if result.is_err() {
+        mod_manager.discard_staged_update(profile_folder_arg.as_deref(), &mod_data.mod_id, &staged);
+      }
+      result
     };
 
     match install_result {
       Ok(installed_mod) => {
         log::info!("Successfully updated mod: {}", mod_data.mod_id);
         succeeded.push(mod_data.mod_id.clone());
-
         installed_mods.push(InstalledModInfo {
-          mod_id: installed_mod.id.clone(),
-          mod_name: installed_mod.name.clone(),
-          installed_vpks: installed_mod.installed_vpks.clone(),
-          file_tree: installed_mod.file_tree.clone(),
+          mod_id: installed_mod.id,
+          mod_name: installed_mod.name,
+          installed_vpks: installed_mod.installed_vpks,
+          file_tree: installed_mod.file_tree,
         });
       }
       Err(e) => {
-        log::error!("Failed to install updated mod {}: {:?}", mod_data.mod_id, e);
-        failed.push((mod_data.mod_id.clone(), format!("{:?}", e)));
+        log::error!("Failed to install updated mod {}: {e}", mod_data.mod_id);
+        failed.push((mod_data.mod_id.clone(), e.to_string()));
       }
     }
   }

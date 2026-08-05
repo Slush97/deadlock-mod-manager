@@ -368,6 +368,8 @@ pub async fn import_profile_batch(
       profile_folder: Some(final_profile_folder.clone()),
       is_profile_import: true,
       file_tree: mod_data.file_tree.clone(),
+      stage_only: false,
+      completion: None,
     };
 
     let manager = get_download_manager(app_handle.clone()).await;

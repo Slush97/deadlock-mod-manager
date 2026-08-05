@@ -44,6 +44,8 @@ pub async fn queue_download(
     profile_folder,
     is_profile_import: false,
     file_tree: None,
+    stage_only: false,
+    completion: None,
   };
 
   let manager = get_download_manager(app_handle).await;
@@ -276,6 +278,8 @@ pub async fn debug_queue_local_zip(
     profile_folder: None,
     is_profile_import: false,
     file_tree: None,
+    stage_only: false,
+    completion: None,
   };
 
   DownloadManager::process_local_file(task, dest, app_handle).await

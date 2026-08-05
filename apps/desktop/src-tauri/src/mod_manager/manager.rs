@@ -10,7 +10,7 @@ use crate::mod_manager::{
   mod_repository::{Mod, ModRepository},
   reorder_journal::ReorderJournal,
   steam_manager::SteamManager,
-  vpk_manager::{MissingVpkPolicy, VpkManager},
+  vpk_manager::{MissingVpkPolicy, StagedVpk, VpkManager},
   vpk_manifest::{ProfileVpkManifest, ProfileVpkManifestEntry},
 };
 use log;
@@ -27,6 +27,20 @@ const UNORDERED_FALLBACK_ORDER: u32 = u32::MAX;
 pub struct ReorderRecoveryReport {
   pub restored_vpks: Vec<String>,
   pub manifest_updated: bool,
+}
+
+/// A downloaded update whose VPK files are staged in the addons dir and ready
+/// to replace the mod's live install.
+pub struct StagedUpdate<'a> {
+  pub mod_id: &'a str,
+  pub mod_name: &'a str,
+  pub is_map: bool,
+  /// The tree the frontend had for the previous install; unselected entries
+  /// carry over so the mod's known variants are not forgotten on update.
+  pub previous_file_tree: Option<&'a ModFileTree>,
+  /// VPK names the frontend still believes are installed.
+  pub frontend_vpks: &'a [String],
+  pub staged: &'a [StagedVpk],
 }
 
 pub struct ModManager {
@@ -435,6 +449,218 @@ impl ModManager {
 
     log::info!("Mod installation (enable) completed successfully");
     Ok(deadlock_mod)
+  }
+
+  /// The staged files must exist and carry bytes before the old install is
+  /// allowed to go; a truncated download would otherwise destroy a working mod.
+  pub fn validate_staged_update(
+    &self,
+    profile_folder: Option<&str>,
+    mod_id: &str,
+    staged: &[StagedVpk],
+  ) -> Result<(), Error> {
+    if staged.is_empty() {
+      return Err(Error::ModInvalid(format!(
+        "Update for mod {mod_id} produced no VPK files"
+      )));
+    }
+
+    let addons_path = self.get_addons_path(profile_folder)?;
+
+    for entry in staged {
+      let staged_name = VpkManager::staged_vpk_name(mod_id, &entry.original_name);
+      let metadata = std::fs::metadata(addons_path.join(&staged_name))
+        .map_err(|e| Error::ModInvalid(format!("Staged VPK {staged_name} is not readable: {e}")))?;
+
+      if metadata.len() == 0 {
+        return Err(Error::ModInvalid(format!(
+          "Staged VPK {staged_name} is empty"
+        )));
+      }
+    }
+
+    Ok(())
+  }
+
+  pub fn discard_staged_update(
+    &self,
+    profile_folder: Option<&str>,
+    mod_id: &str,
+    staged: &[StagedVpk],
+  ) {
+    let Ok(addons_path) = self.get_addons_path(profile_folder) else {
+      return;
+    };
+
+    let originals: Vec<String> = staged
+      .iter()
+      .map(|entry| entry.original_name.clone())
+      .collect();
+    self
+      .vpk_manager
+      .discard_staged_vpks(&addons_path, mod_id, &originals);
+  }
+
+  /// Commit a validated staged update: capture the load order, retire every old
+  /// VPK, promote the staged files onto their disabled names, enable them, and
+  /// put the captured order back. Any failure before the removal leaves the old
+  /// install untouched; after it the manifest still describes what is on disk.
+  pub fn apply_staged_update(
+    &mut self,
+    update: StagedUpdate<'_>,
+    profile_folder: Option<String>,
+  ) -> Result<Mod, Error> {
+    let addons_path = self.get_addons_path(profile_folder.as_deref())?;
+
+    let mut manifest = ProfileVpkManifest::load(&addons_path)?;
+    let manifest_entry = manifest.mods.get(update.mod_id).cloned();
+    let install_order = manifest_entry.as_ref().and_then(|entry| entry.order);
+
+    let old_vpks = Self::resolve_replaced_vpks(
+      &addons_path,
+      update.mod_id,
+      manifest_entry.as_ref(),
+      update.frontend_vpks,
+    )?;
+
+    log::info!(
+      "Retiring {} old VPK file(s) for mod {}: {old_vpks:?}",
+      old_vpks.len(),
+      update.mod_id
+    );
+
+    // Pre-checks every file for write access before deleting any, so a locked
+    // VPK aborts here with the old install still whole.
+    self.vpk_manager.remove_vpks(&old_vpks, &addons_path)?;
+
+    manifest.remove_mod(update.mod_id);
+    manifest.save(&addons_path)?;
+
+    let mut promoted: Vec<(String, &StagedVpk)> = Vec::with_capacity(update.staged.len());
+    for entry in update.staged {
+      let prefixed_name =
+        self
+          .vpk_manager
+          .promote_staged_vpk(&addons_path, update.mod_id, &entry.original_name)?;
+      promoted.push((prefixed_name, entry));
+    }
+
+    let file_tree = Self::build_updated_file_tree(&addons_path, update.previous_file_tree, &promoted);
+
+    let installed_mod = self.install_mod(
+      Mod {
+        id: update.mod_id.to_string(),
+        name: update.mod_name.to_string(),
+        is_map: update.is_map,
+        installed_vpks: Vec::new(),
+        file_tree: Some(file_tree),
+        // Handing install_mod the order would make it renumber every pak in the
+        // profile once per updated mod; the order is restored below instead.
+        install_order: None,
+        original_vpk_names: Vec::new(),
+      },
+      profile_folder,
+    )?;
+
+    if install_order.is_some() {
+      let mut manifest = ProfileVpkManifest::load(&addons_path)?;
+      manifest.mark_enabled(
+        update.mod_id,
+        installed_mod.installed_vpks.clone(),
+        installed_mod.original_vpk_names.clone(),
+        install_order,
+      );
+      manifest.save(&addons_path)?;
+    }
+
+    Ok(installed_mod)
+  }
+
+  /// Every name the old install could be sitting under (D-2): the profile
+  /// manifest, whatever the frontend still believes, and a live prefix scan. The
+  /// in-memory repository is deliberately absent — it is global, stale across
+  /// profiles and empty after a restart, which is what let the old count-gated
+  /// fallbacks skip live VPK files.
+  fn resolve_replaced_vpks(
+    addons_path: &Path,
+    mod_id: &str,
+    manifest_entry: Option<&ProfileVpkManifestEntry>,
+    frontend_vpks: &[String],
+  ) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+
+    let manifest_vpks: Vec<String> = manifest_entry
+      .map(|entry| {
+        entry
+          .current_vpks
+          .iter()
+          .chain(entry.disabled_vpks.iter())
+          .cloned()
+          .collect()
+      })
+      .unwrap_or_default();
+
+    for name in Self::vpk_filenames(&manifest_vpks)
+      .into_iter()
+      .chain(Self::vpk_filenames(frontend_vpks))
+    {
+      if seen.insert(name.clone()) {
+        names.push(name);
+      }
+    }
+
+    for name in VpkManager::new().find_prefixed_vpks(addons_path, mod_id)? {
+      if seen.insert(name.clone()) {
+        names.push(name);
+      }
+    }
+
+    Ok(names)
+  }
+
+  /// Selected entries describe what was just installed; anything the previous
+  /// tree knew about is kept, unselected, so the variant list survives updates.
+  fn build_updated_file_tree(
+    addons_path: &Path,
+    previous: Option<&ModFileTree>,
+    promoted: &[(String, &StagedVpk)],
+  ) -> ModFileTree {
+    let mut files: Vec<ModFile> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (prefixed_name, staged) in promoted {
+      if !seen.insert(staged.original_name.clone()) {
+        continue;
+      }
+      files.push(ModFile {
+        name: staged.original_name.clone(),
+        path: staged.original_name.clone(),
+        size: std::fs::metadata(addons_path.join(prefixed_name))
+          .map(|metadata| metadata.len())
+          .unwrap_or(0),
+        is_selected: true,
+        archive_name: staged.archive_name.clone(),
+      });
+    }
+
+    if let Some(previous) = previous {
+      for file in &previous.files {
+        if seen.insert(file.name.clone()) {
+          files.push(ModFile {
+            is_selected: false,
+            ..file.clone()
+          });
+        }
+      }
+    }
+
+    let total_files = files.len();
+    ModFileTree {
+      files,
+      total_files,
+      has_multiple_files: total_files > 1,
+    }
   }
 
   pub fn uninstall_mod(
@@ -1298,11 +1524,32 @@ mod tests {
     manager
   }
 
+  /// Vanilla-shaped gameinfo.gi so `install_mod`'s one-time game setup can patch
+  /// it instead of bailing out on an unparseable file.
+  const VANILLA_GAMEINFO: &str = r#""GameInfo"
+{
+  game        "Deadlock"
+  FileSystem
+  {
+    SearchPaths
+    {
+      Game_Language       citadel_*LANGUAGE*
+      Mod                 citadel
+      Write               citadel
+      Game                citadel
+      Mod                 core
+      Write               core
+      Game                core
+    }
+  }
+}
+"#;
+
   fn game_dir() -> tempfile::TempDir {
     let game = tempfile::tempdir().unwrap();
     let citadel = game.path().join("game").join("citadel");
     fs::create_dir_all(&citadel).unwrap();
-    fs::write(citadel.join("gameinfo.gi"), b"").unwrap();
+    fs::write(citadel.join("gameinfo.gi"), VANILLA_GAMEINFO).unwrap();
     game
   }
 
@@ -1826,5 +2073,234 @@ mod tests {
     }
 
     assert!(outside.join("keep.txt").exists());
+  }
+
+  fn stage(addons_path: &Path, mod_id: &str, original: &str, bytes: &[u8]) {
+    fs::write(
+      addons_path.join(VpkManager::staged_vpk_name(mod_id, original)),
+      bytes,
+    )
+    .unwrap();
+  }
+
+  fn staged_vpk(original: &str) -> StagedVpk {
+    StagedVpk {
+      original_name: original.to_string(),
+      archive_name: "mod.zip".to_string(),
+    }
+  }
+
+  fn staged_update<'a>(mod_id: &'a str, staged: &'a [StagedVpk]) -> StagedUpdate<'a> {
+    StagedUpdate {
+      mod_id,
+      mod_name: "Cool Mod",
+      is_map: false,
+      previous_file_tree: None,
+      frontend_vpks: &[],
+      staged,
+    }
+  }
+
+  #[test]
+  fn staged_update_replaces_a_multi_vpk_install_and_keeps_its_order() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"old a").unwrap();
+    fs::write(addons_path.join("pak02_dir.vpk"), b"old b").unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(4),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    stage(&addons_path, "123", "b.vpk", b"new b");
+    let staged = vec![staged_vpk("a.vpk"), staged_vpk("b.vpk")];
+
+    let mut manager = test_manager(game.path());
+    manager.validate_staged_update(None, "123", &staged).unwrap();
+    let installed = manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap();
+
+    assert_eq!(
+      installed.installed_vpks,
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()]
+    );
+    assert_eq!(
+      installed.original_vpk_names,
+      vec!["a.vpk".to_string(), "b.vpk".to_string()]
+    );
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"new a");
+    assert_eq!(fs::read(addons_path.join("pak02_dir.vpk")).unwrap(), b"new b");
+    assert!(
+      !addons_path
+        .join(VpkManager::staged_vpk_name("123", "a.vpk"))
+        .exists()
+    );
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    let entry = &saved.mods["123"];
+    assert!(entry.enabled);
+    assert_eq!(entry.order, Some(4));
+    assert_eq!(
+      entry.current_vpks,
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()]
+    );
+    assert_eq!(
+      entry.original_vpk_names,
+      vec!["a.vpk".to_string(), "b.vpk".to_string()]
+    );
+  }
+
+  #[test]
+  fn staged_update_validation_rejects_an_empty_staged_file_before_anything_is_removed() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"old").unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    stage(&addons_path, "123", "a.vpk", b"");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    let manager = test_manager(game.path());
+    let err = manager
+      .validate_staged_update(None, "123", &staged)
+      .unwrap_err();
+    manager.discard_staged_update(None, "123", &staged);
+
+    assert!(err.to_string().contains("is empty"), "{err}");
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"old");
+    assert!(
+      !addons_path
+        .join(VpkManager::staged_vpk_name("123", "a.vpk"))
+        .exists()
+    );
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(
+      saved.mods["123"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+  }
+
+  #[test]
+  fn staged_update_keeps_the_old_install_when_an_old_vpk_cannot_be_removed() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"old a").unwrap();
+    // Opening a directory for write always fails, so the removal pre-check
+    // rejects the batch before a single old file is deleted.
+    fs::create_dir(addons_path.join("pak02_dir.vpk")).unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(2),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    let mut manager = test_manager(game.path());
+    let err = manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap_err();
+
+    assert!(matches!(err, Error::VpkInUse(_)), "{err}");
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"old a");
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert!(saved.mods["123"].enabled);
+    assert_eq!(saved.mods["123"].order, Some(2));
+  }
+
+  #[test]
+  fn staged_update_leaves_the_manifest_truthful_when_promotion_fails() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"old a").unwrap();
+    // A directory on the promotion target cannot be removed or renamed over, so
+    // the swap dies after the old install is already gone.
+    fs::create_dir(addons_path.join("123_a.vpk")).unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+      Some(1),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    let mut manager = test_manager(game.path());
+    manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap_err();
+
+    assert!(!addons_path.join("pak01_dir.vpk").exists());
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert!(
+      !saved.mods.contains_key("123"),
+      "manifest must not claim an install whose files are gone"
+    );
+  }
+
+  #[test]
+  fn staged_update_removes_old_vpks_named_only_by_the_frontend_or_found_on_disk() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"manifest").unwrap();
+    fs::write(addons_path.join("pak05_dir.vpk"), b"frontend only").unwrap();
+    fs::write(addons_path.join("123_extra.vpk"), b"prefix scan only").unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    // A fresh manager stands in for a restart: the in-memory repository is
+    // empty, which is exactly when the old count-gated fallbacks gave up.
+    let mut manager = test_manager(game.path());
+    assert!(manager.mod_repository.get_mod("123").is_none());
+
+    let frontend_vpks = vec!["pak05_dir.vpk".to_string()];
+    let installed = manager
+      .apply_staged_update(
+        StagedUpdate {
+          frontend_vpks: &frontend_vpks,
+          ..staged_update("123", &staged)
+        },
+        None,
+      )
+      .unwrap();
+
+    assert_eq!(installed.installed_vpks, vec!["pak01_dir.vpk".to_string()]);
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"new a");
+    assert!(!addons_path.join("pak05_dir.vpk").exists());
+    assert!(!addons_path.join("123_extra.vpk").exists());
   }
 }

@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 const LEGACY_REORDER_DIR: &str = "temp_reorder";
+const STAGED_VPK_PREFIX: &str = "dmm_staged_";
+const STAGED_VPK_SUFFIX: &str = ".part";
 
 /// Where each journalled VPK ended up after an interrupted reorder was recovered.
 pub struct RecoveredReorder {
@@ -17,6 +19,14 @@ pub struct RecoveredReorder {
   pub resolved_names: Vec<String>,
   /// Only the files this recovery actually moved.
   pub restored_vpks: Vec<String>,
+}
+
+/// A VPK an update has downloaded into the addons dir under a staging name but
+/// has not committed onto the live install yet.
+#[derive(Clone, Debug)]
+pub struct StagedVpk {
+  pub original_name: String,
+  pub archive_name: String,
 }
 
 /// How to handle enabled VPK files that are recorded but missing on disk.
@@ -631,6 +641,110 @@ impl VpkManager {
     }
 
     Ok(prefixed_vpks)
+  }
+
+  /// Staging name for a VPK an update has downloaded but not committed yet.
+  /// The `.part` extension is not `.vpk`, so the pak regex, every `.vpk`
+  /// extension filter and `find_prefixed_vpks` all skip it, and promotion is a
+  /// same-directory rename (atomic, never cross-device).
+  pub fn staged_vpk_name(mod_id: &str, original_name: &str) -> String {
+    format!("{STAGED_VPK_PREFIX}{mod_id}_{original_name}{STAGED_VPK_SUFFIX}")
+  }
+
+  /// Copy the selected VPKs out of an extracted archive into the addons dir
+  /// under staging names. Returns the original file names that were staged.
+  pub fn stage_vpks(
+    &self,
+    source_dir: &Path,
+    addons_path: &Path,
+    mod_id: &str,
+    selected_originals: Option<&HashSet<String>>,
+  ) -> Result<Vec<String>, Error> {
+    let mut vpk_files = Vec::new();
+    self.collect_vpks_from_dir(source_dir, &mut vpk_files)?;
+    vpk_files.sort();
+
+    // A single-VPK archive offers nothing to choose between, so a selection
+    // recorded against the previous release's file name must not skip it.
+    let selection = if vpk_files.len() > 1 {
+      selected_originals
+    } else {
+      None
+    };
+
+    let mut staged = Vec::new();
+    for vpk_path in vpk_files {
+      let Some(original_name) = vpk_path.file_name().and_then(|n| n.to_str()) else {
+        continue;
+      };
+
+      if selection.is_some_and(|names| !names.contains(original_name)) {
+        continue;
+      }
+
+      let staged_name = Self::staged_vpk_name(mod_id, original_name);
+      self
+        .filesystem
+        .copy_file(&vpk_path, &addons_path.join(&staged_name))?;
+      log::info!("Staged VPK for mod {mod_id}: {original_name} -> {staged_name}");
+      staged.push(original_name.to_string());
+    }
+
+    Ok(staged)
+  }
+
+  /// Move a staged VPK onto its disabled `{mod_id}_{original}` name.
+  pub fn promote_staged_vpk(
+    &self,
+    addons_path: &Path,
+    mod_id: &str,
+    original_name: &str,
+  ) -> Result<String, Error> {
+    let staged_name = Self::staged_vpk_name(mod_id, original_name);
+    let from = addons_path.join(&staged_name);
+    let prefixed_name = format!("{mod_id}_{original_name}");
+    let to = addons_path.join(&prefixed_name);
+
+    // `fs::rename` replaces the destination on both Unix and Windows, so
+    // anything holding the target name goes deliberately, never silently.
+    if to.exists()
+      && let Err(e) =
+        fs_retry::retry_file_operation("remove", &prefixed_name, || fs::remove_file(&to))
+    {
+      return Err(fs_retry::map_file_lock_error(
+        "promote staged",
+        &prefixed_name,
+        e,
+      ));
+    }
+
+    if let Err(e) = fs_retry::retry_file_operation("promote staged", &staged_name, || {
+      fs::rename(&from, &to)
+    }) {
+      return Err(fs_retry::map_file_lock_error(
+        "promote staged",
+        &staged_name,
+        e,
+      ));
+    }
+
+    log::info!("Promoted staged VPK for mod {mod_id}: {staged_name} -> {prefixed_name}");
+    Ok(prefixed_name)
+  }
+
+  /// Drop the staging artifacts of an update that gave up before committing.
+  pub fn discard_staged_vpks(&self, addons_path: &Path, mod_id: &str, original_names: &[String]) {
+    for original_name in original_names {
+      let staged_name = Self::staged_vpk_name(mod_id, original_name);
+      let staged_path = addons_path.join(&staged_name);
+      if !staged_path.exists() {
+        continue;
+      }
+      match fs::remove_file(&staged_path) {
+        Ok(()) => log::info!("Discarded staged VPK: {staged_name}"),
+        Err(e) => log::warn!("Failed to discard staged VPK {staged_name}: {e}"),
+      }
+    }
   }
 
   /// Helper method to recursively collect VPK files
@@ -1373,5 +1487,93 @@ mod tests {
     assert_eq!(result, vec!["123456_first.vpk".to_string()]);
     assert!(temp.path().join("123456_first.vpk").exists());
     assert!(!temp.path().join("pak01_dir.vpk").exists());
+  }
+
+  #[test]
+  fn staging_honours_the_selection_for_a_multi_vpk_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("extracted");
+    let addons_path = temp.path().join("addons");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&addons_path).unwrap();
+    write_vpk(&source, "wanted.vpk");
+    write_vpk(&source, "unwanted.vpk");
+
+    let selection: HashSet<String> = ["wanted.vpk".to_string()].into_iter().collect();
+    let staged = VpkManager::new()
+      .stage_vpks(&source, &addons_path, "123", Some(&selection))
+      .unwrap();
+
+    assert_eq!(staged, vec!["wanted.vpk".to_string()]);
+    assert!(addons_path.join("dmm_staged_123_wanted.vpk.part").is_file());
+    assert!(!addons_path.join("dmm_staged_123_unwanted.vpk.part").exists());
+  }
+
+  #[test]
+  fn staging_ignores_a_stale_selection_for_a_single_vpk_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("extracted");
+    let addons_path = temp.path().join("addons");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&addons_path).unwrap();
+    write_vpk(&source, "renamed_by_the_author.vpk");
+
+    let selection: HashSet<String> = ["old_name.vpk".to_string()].into_iter().collect();
+    let staged = VpkManager::new()
+      .stage_vpks(&source, &addons_path, "123", Some(&selection))
+      .unwrap();
+
+    assert_eq!(staged, vec!["renamed_by_the_author.vpk".to_string()]);
+  }
+
+  #[test]
+  fn staged_files_are_invisible_to_every_vpk_scanner() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak01_dir.vpk");
+    fs::write(
+      addons_path.join(VpkManager::staged_vpk_name("123", "a.vpk")),
+      b"staged",
+    )
+    .unwrap();
+
+    let manager = VpkManager::new();
+    assert!(
+      manager
+        .find_prefixed_vpks(addons_path, "123")
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+      manager.find_next_available_vpk_number(addons_path).unwrap(),
+      2
+    );
+    assert_eq!(
+      VpkManager::enabled_vpk_number("dmm_staged_123_a.vpk.part"),
+      None
+    );
+  }
+
+  #[test]
+  fn promotion_moves_a_staged_file_onto_its_disabled_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    fs::write(
+      addons_path.join(VpkManager::staged_vpk_name("123", "a.vpk")),
+      b"new",
+    )
+    .unwrap();
+
+    let promoted = VpkManager::new()
+      .promote_staged_vpk(addons_path, "123", "a.vpk")
+      .unwrap();
+
+    assert_eq!(promoted, "123_a.vpk");
+    assert_eq!(fs::read(addons_path.join("123_a.vpk")).unwrap(), b"new");
+    assert!(
+      !addons_path
+        .join(VpkManager::staged_vpk_name("123", "a.vpk"))
+        .exists()
+    );
   }
 }

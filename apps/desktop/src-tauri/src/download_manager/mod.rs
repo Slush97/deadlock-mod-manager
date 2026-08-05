@@ -2,6 +2,7 @@ pub mod downloader;
 
 use crate::app_runtime::AppHandle;
 use crate::errors::Error;
+use crate::mod_manager::vpk_manager::StagedVpk;
 use downloader::{DownloadProgress as FileProgress, PauseHandle, download_file_resumable};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,6 +19,11 @@ pub struct DownloadFileDto {
   pub size: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DownloadOutcome {
+  pub staged_vpks: Vec<StagedVpk>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadTask {
   pub mod_id: String,
@@ -26,6 +32,10 @@ pub struct DownloadTask {
   pub profile_folder: Option<String>,
   pub is_profile_import: bool,
   pub file_tree: Option<crate::mod_manager::file_tree::ModFileTree>,
+  /// Copy extracted VPKs to scanner-invisible staging names instead of live
+  /// prefixed names, so the caller can validate before touching the install.
+  pub stage_only: bool,
+  pub completion: Option<tokio::sync::mpsc::Sender<Result<DownloadOutcome, String>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,6 +147,26 @@ impl DownloadManager {
 
     self.process_queue().await;
     Ok(())
+  }
+
+  /// Queue a task and wait for its whole pipeline — transfer *and* extraction —
+  /// to report. `get_download_status` drops the entry the moment the transfer
+  /// ends, so polling it cannot tell "still extracting" from "finished".
+  pub async fn download_to_completion(
+    &self,
+    mut task: DownloadTask,
+  ) -> Result<DownloadOutcome, Error> {
+    let (completion, mut results) = tokio::sync::mpsc::channel(1);
+    task.completion = Some(completion);
+    self.queue_download(task).await?;
+
+    match results.recv().await {
+      Some(Ok(outcome)) => Ok(outcome),
+      Some(Err(message)) => Err(Error::DownloadFailed(message)),
+      None => Err(Error::DownloadFailed(
+        "Download task ended without reporting a result".to_string(),
+      )),
+    }
   }
 
   async fn process_queue(&self) {
@@ -343,6 +373,10 @@ impl DownloadManager {
         )
         .ok();
 
+      if let Some(completion) = &task.completion {
+        completion.send(Err(error_message.clone())).await.ok();
+      }
+
       return Err(Error::DownloadFailed(error_message));
     }
 
@@ -353,32 +387,42 @@ impl DownloadManager {
 
     // Spawn extraction as a detached task so it doesn't block subsequent downloads
     let task_path = task.target_dir.to_string_lossy().to_string();
+    let completion = task.completion.clone();
     tokio::spawn(async move {
-      if let Err(e) = Self::process_downloaded_files(&task, &downloaded_files, &app_handle).await {
-        log::error!("Failed to process downloaded files for mod {mod_id}: {e}");
+      let result = Self::process_downloaded_files(&task, &downloaded_files, &app_handle).await;
 
-        app_handle
-          .emit(
-            "download-error",
-            DownloadErrorEvent {
-              mod_id: mod_id.clone(),
-              error: format!("Failed to process files: {e}"),
-            },
-          )
-          .ok();
+      let reply = match result {
+        Ok(outcome) => {
+          app_handle
+            .emit(
+              "download-completed",
+              DownloadCompletedEvent {
+                mod_id: mod_id.clone(),
+                path: task_path,
+              },
+            )
+            .ok();
+          Ok(outcome)
+        }
+        Err(e) => {
+          log::error!("Failed to process downloaded files for mod {mod_id}: {e}");
 
-        return;
+          app_handle
+            .emit(
+              "download-error",
+              DownloadErrorEvent {
+                mod_id: mod_id.clone(),
+                error: format!("Failed to process files: {e}"),
+              },
+            )
+            .ok();
+          Err(format!("Failed to process files: {e}"))
+        }
+      };
+
+      if let Some(completion) = completion {
+        completion.send(reply).await.ok();
       }
-
-      app_handle
-        .emit(
-          "download-completed",
-          DownloadCompletedEvent {
-            mod_id: mod_id.clone(),
-            path: task_path,
-          },
-        )
-        .ok();
     });
 
     Ok(())
@@ -388,7 +432,7 @@ impl DownloadManager {
     task: &DownloadTask,
     downloaded_files: &[PathBuf],
     app_handle: &AppHandle,
-  ) -> Result<(), Error> {
+  ) -> Result<DownloadOutcome, Error> {
     use crate::commands::state::MANAGER;
     use crate::mod_manager::archive_extractor::ArchiveExtractor;
     use crate::mod_manager::vpk_manager::VpkManager;
@@ -433,6 +477,8 @@ impl DownloadManager {
     let mut found_font_infos: Vec<crate::mod_manager::FontInfo> = Vec::new();
     let mut seen_font_files = HashSet::new();
     let mut vpk_archive_map: HashMap<String, String> = HashMap::new();
+    let mut outcome = DownloadOutcome::default();
+    let mut staged_originals: HashSet<String> = HashSet::new();
 
     let emit_fonts_found = |font_infos: &[crate::mod_manager::FontInfo]| {
       if font_infos.is_empty() {
@@ -558,6 +604,41 @@ impl DownloadManager {
         .unwrap_or("unknown")
         .to_string();
 
+      if task.stage_only {
+        let selected_originals = task.file_tree.as_ref().map(|provided| {
+          provided
+            .files
+            .iter()
+            .filter(|file| file.is_selected)
+            .map(|file| file.name.clone())
+            .collect::<HashSet<String>>()
+        });
+
+        let staged = vpk_manager.stage_vpks(
+          &extracted_dir,
+          &destination_path,
+          &task.mod_id,
+          selected_originals.as_ref(),
+        )?;
+
+        for original_name in staged {
+          if !staged_originals.insert(original_name.clone()) {
+            log::warn!(
+              "Archive {archive_name} restaged VPK {original_name} for mod {}",
+              task.mod_id
+            );
+            continue;
+          }
+          outcome.staged_vpks.push(StagedVpk {
+            original_name,
+            archive_name: archive_name.clone(),
+          });
+        }
+
+        Self::cleanup_extracted(&extracted_dir, file_path);
+        continue;
+      }
+
       match file_tree_analyzer.get_file_tree_from_extracted(&extracted_dir, &archive_name) {
         Ok(file_tree) => {
           log::info!(
@@ -567,45 +648,45 @@ impl DownloadManager {
           );
 
           if file_tree.has_multiple_files {
-            if task.is_profile_import {
-              if let Some(ref provided_file_tree) = task.file_tree {
-                log::info!(
-                  "Profile import: File tree provided with selections, copying selected VPKs for mod: {}",
-                  task.mod_id
-                );
+            if let Some(ref provided_file_tree) = task.file_tree {
+              log::info!(
+                "File tree provided with selections, copying selected VPKs for mod: {}",
+                task.mod_id
+              );
 
-                let copied_vpks = vpk_manager.copy_selected_vpks_with_prefix(
-                  &extracted_dir,
-                  &destination_path,
-                  &task.mod_id,
-                  provided_file_tree,
-                )?;
+              let copied_vpks = vpk_manager.copy_selected_vpks_with_prefix(
+                &extracted_dir,
+                &destination_path,
+                &task.mod_id,
+                provided_file_tree,
+              )?;
 
-                log::info!(
-                  "Copied {} VPKs for mod {}: {:?}",
-                  copied_vpks.len(),
-                  task.mod_id,
-                  copied_vpks
-                );
+              log::info!(
+                "Copied {} VPKs for mod {}: {:?}",
+                copied_vpks.len(),
+                task.mod_id,
+                copied_vpks
+              );
 
-                if copied_vpks.is_empty() {
-                  log::error!("No VPKs were copied for mod: {}", task.mod_id);
-                  return Err(Error::InvalidInput(
-                    "No VPKs matched the file tree selection".to_string(),
-                  ));
-                }
-
-                emit_fonts_found(&found_font_infos);
-                Self::cleanup_extracted(&extracted_dir, file_path);
-                return Ok(());
-              } else {
-                log::info!(
-                  "Profile import: Mod has multiple VPK files, skipping file tree event for mod: {}",
-                  task.mod_id
-                );
-                emit_fonts_found(&found_font_infos);
-                return Ok(());
+              if copied_vpks.is_empty() {
+                log::error!("No VPKs were copied for mod: {}", task.mod_id);
+                return Err(Error::InvalidInput(
+                  "No VPKs matched the file tree selection".to_string(),
+                ));
               }
+
+              emit_fonts_found(&found_font_infos);
+              Self::cleanup_extracted(&extracted_dir, file_path);
+              return Ok(outcome);
+            }
+
+            if task.is_profile_import {
+              log::info!(
+                "Profile import: Mod has multiple VPK files, skipping file tree event for mod: {}",
+                task.mod_id
+              );
+              emit_fonts_found(&found_font_infos);
+              return Ok(outcome);
             }
 
             log::info!(
@@ -624,7 +705,7 @@ impl DownloadManager {
               .ok();
 
             emit_fonts_found(&found_font_infos);
-            return Ok(());
+            return Ok(outcome);
           }
 
           log::info!(
@@ -656,7 +737,9 @@ impl DownloadManager {
       }
     }
 
-    if !task.is_profile_import {
+    // A staged task's live VPKs are still the pre-update ones, so aggregating
+    // them here would push a stale tree at the frontend mid-swap.
+    if !task.is_profile_import && !task.stage_only {
       let prefixed_vpks = vpk_manager.find_prefixed_vpks(&destination_path, &task.mod_id)?;
 
       if !prefixed_vpks.is_empty() {
@@ -716,7 +799,7 @@ impl DownloadManager {
       "Finished processing downloaded files for mod: {}",
       task.mod_id
     );
-    Ok(())
+    Ok(outcome)
   }
 
   fn cleanup_extracted(extracted_dir: &PathBuf, archive_path: &PathBuf) {
@@ -837,6 +920,8 @@ impl DownloadManager {
     file_path: std::path::PathBuf,
     app_handle: AppHandle,
   ) -> Result<(), Error> {
-    Self::process_downloaded_files(&task, &[file_path], &app_handle).await
+    Self::process_downloaded_files(&task, &[file_path], &app_handle)
+      .await
+      .map(|_| ())
   }
 }
