@@ -11,7 +11,7 @@ import {
 } from "@/lib/mods/installed-originals";
 import { loadProfileVpkManifest } from "@/lib/mods/profile-vpk-manifest";
 import { usePersistedStore } from "@/lib/store";
-import { BatchUpdateResultSchema } from "@/lib/validation/batch-update";
+import { parseBatchUpdateResult } from "@/lib/validation/batch-update";
 import type {
   BatchUpdateProgressEvent,
   ModDownloadItem,
@@ -184,7 +184,13 @@ export const useBatchUpdate = () => {
         maxBackups: maxBackupCount,
       });
 
-      const result = BatchUpdateResultSchema.parse(rawResult);
+      const result = parseBatchUpdateResult(rawResult);
+
+      if (result.malformedInstalledMods > 0) {
+        logger
+          .withMetadata({ malformed: result.malformedInstalledMods })
+          .error("Discarded unreadable batch update entries");
+      }
 
       for (const installedModInfo of result.installedMods) {
         const updatableMod = updatableMods.find(
