@@ -5,6 +5,11 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import logger from "@/lib/logger";
+import {
+  applyInstalledSelection,
+  deriveInstalledOriginalNames,
+} from "@/lib/mods/installed-originals";
+import { loadProfileVpkManifest } from "@/lib/mods/profile-vpk-manifest";
 import { usePersistedStore } from "@/lib/store";
 import { BatchUpdateResultSchema } from "@/lib/validation/batch-update";
 import type {
@@ -55,7 +60,11 @@ export const useBatchUpdate = () => {
   }, []);
 
   const prepareUpdates = useCallback(
-    (updates: Array<{ mod: ModDto; downloads: ModDownloadItem[] }>) => {
+    async (updates: Array<{ mod: ModDto; downloads: ModDownloadItem[] }>) => {
+      const manifest = await loadProfileVpkManifest(
+        getActiveProfile()?.folderName ?? null,
+      );
+
       const prepared = updates.map((update) => {
         const localMod = localMods.find(
           (m) => m.remoteId === update.mod.remoteId,
@@ -81,24 +90,14 @@ export const useBatchUpdate = () => {
         }
 
         let selectedFileTree = localMod?.installedFileTree;
-        if (
-          selectedFileTree &&
-          localMod?.installedVpks &&
-          localMod.installedVpks.length > 0
-        ) {
-          const installedNames = new Set(
-            localMod.installedVpks.map((vpkPath) => {
-              const filename = vpkPath.split(/[\\/]/).pop() || "";
-              return filename.replace(new RegExp(`^${localMod.remoteId}_`), "");
-            }),
+        if (localMod && selectedFileTree) {
+          selectedFileTree = applyInstalledSelection(
+            selectedFileTree,
+            deriveInstalledOriginalNames(
+              localMod,
+              manifest.mods[localMod.remoteId],
+            ),
           );
-          selectedFileTree = {
-            ...selectedFileTree,
-            files: selectedFileTree.files.map((f) => ({
-              ...f,
-              is_selected: installedNames.has(f.name),
-            })),
-          };
         }
 
         return {
@@ -112,7 +111,7 @@ export const useBatchUpdate = () => {
       setUpdatableMods(prepared);
       return prepared;
     },
-    [localMods],
+    [localMods, getActiveProfile],
   );
 
   const setSelectedDownloads = (

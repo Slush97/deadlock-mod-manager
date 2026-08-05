@@ -70,7 +70,7 @@ export const BatchUpdateDialog = ({
 
   useEffect(() => {
     if (open && updates.length > 0) {
-      prepareUpdates(updates);
+      void prepareUpdates(updates);
     }
   }, [open, updates, prepareUpdates]);
 

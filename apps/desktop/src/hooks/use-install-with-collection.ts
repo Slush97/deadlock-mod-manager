@@ -2,6 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { appLocalDataDir, join } from "@tauri-apps/api/path";
 import { useState } from "react";
 import { createLogger } from "@/lib/logger";
+import {
+  applyInstalledSelection,
+  deriveInstalledOriginalNames,
+} from "@/lib/mods/installed-originals";
+import { loadProfileVpkManifest } from "@/lib/mods/profile-vpk-manifest";
 import { usePersistedStore } from "@/lib/store";
 import type {
   InstallableMod,
@@ -205,23 +210,13 @@ const useInstallWithCollection = (): UseInstallWithCollectionReturn => {
               })
               .info("Mod has previous VPK selection, using it for re-enable");
 
-            // Create a new file tree with only previously selected files marked as selected
-            const previouslySelectedFiles = new Set(
-              mod.installedVpks.map((vpkPath) => {
-                // Extract the original filename from the path
-                const filename = vpkPath.split(/[\\/]/).pop() || "";
-                // Remove the mod prefix if present (e.g., "modId_file.vpk" -> "file.vpk")
-                return filename.replace(new RegExp(`^${mod.remoteId}_`), "");
-              }),
+            const manifest = await loadProfileVpkManifest(
+              getActiveProfile()?.folderName ?? null,
             );
-
-            const updatedFileTree: ModFileTree = {
-              ...mod.installedFileTree,
-              files: mod.installedFileTree.files.map((file) => ({
-                ...file,
-                is_selected: previouslySelectedFiles.has(file.name),
-              })),
-            };
+            const updatedFileTree: ModFileTree = applyInstalledSelection(
+              mod.installedFileTree,
+              deriveInstalledOriginalNames(mod, manifest.mods[mod.remoteId]),
+            );
 
             logger
               .withMetadata({
