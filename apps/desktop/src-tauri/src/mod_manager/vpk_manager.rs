@@ -1,9 +1,10 @@
 use crate::errors::Error;
 use crate::mod_manager::filesystem_helper::FileSystemHelper;
 use crate::mod_manager::fs_retry;
+use crate::mod_manager::reorder_journal::{ReorderJournal, ReorderJournalEntry};
 use log;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -96,96 +97,155 @@ impl VpkManager {
       )));
     }
 
-    // Create a temporary directory for safe reordering
-    let temp_dir = addons_path.join("temp_reorder");
-    if temp_dir.exists() {
-      std::fs::remove_dir_all(&temp_dir)?;
+    let owned_vpks: HashSet<String> = mod_vpk_mapping
+      .iter()
+      .flat_map(|(_, vpk_names)| vpk_names.iter().map(|name| Self::vpk_filename(name)))
+      .collect();
+    let reserved_numbers = Self::unmanaged_vpk_numbers(addons_path, &owned_vpks)?;
+    let journal = ReorderJournal::new(Self::plan_reorder(mod_vpk_mapping, &reserved_numbers));
+
+    if journal.entries.is_empty() {
+      log::info!("No VPK files to reorder");
+      return Ok(
+        mod_vpk_mapping
+          .iter()
+          .map(|(mod_id, _)| (mod_id.clone(), Vec::new()))
+          .collect(),
+      );
     }
-    std::fs::create_dir_all(&temp_dir)?;
 
-    log::info!("Created temporary directory: {temp_dir:?}");
+    journal.save(addons_path)?;
 
-    let mut updated_mappings = Vec::new();
+    let mut staged: Vec<(String, String)> = Vec::new();
+    for entry in &journal.entries {
+      let from = addons_path.join(&entry.old_name);
+      let to = addons_path.join(&entry.tmp_name);
 
-    // Step 1: Move enabled pak##_dir.vpk files to the temporary directory.
-    // Disabled prefixed VPKs and unmanaged files should not be touched.
-    if addons_path.exists() {
-      for entry in std::fs::read_dir(addons_path)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_file()
-          && path.extension().is_some_and(|ext| ext == "vpk")
-          && let Some(filename) = path.file_name().and_then(|n| n.to_str())
-        {
-          if !Self::is_enabled_vpk_name(filename) {
-            log::debug!("Skipping non-enabled VPK during reorder: {filename}");
-            continue;
-          }
-
-          let temp_path = temp_dir.join(filename);
-          std::fs::rename(&path, &temp_path)?;
-          log::debug!("Moved {filename} to temporary directory");
-        }
+      if let Err(e) =
+        fs_retry::retry_file_operation("reorder stage", &entry.old_name, || fs::rename(&from, &to))
+      {
+        log::error!(
+          "Failed to stage VPK {} for reorder: {e}, rolling back {count} staged file(s)",
+          entry.old_name,
+          count = staged.len()
+        );
+        let error = Self::rollback_vpk_renames_on_failure(
+          addons_path,
+          staged,
+          fs_retry::map_file_lock_error("reorder", &entry.old_name, e),
+        );
+        return Err(Self::discard_journal_after_rollback(addons_path, error));
       }
+
+      staged.push((entry.tmp_name.clone(), entry.old_name.clone()));
     }
 
-    // Step 2: Place VPKs back with sequential numbering starting from pak01 based on order
-    let mut current_number = 1u32;
+    let mut promoted: Vec<(String, String)> = Vec::new();
+    for entry in &journal.entries {
+      let from = addons_path.join(&entry.tmp_name);
+      let to = addons_path.join(&entry.final_name);
 
+      if let Err(e) = fs_retry::retry_file_operation("reorder promote", &entry.tmp_name, || {
+        fs::rename(&from, &to)
+      }) {
+        log::error!(
+          "Failed to promote reordered VPK {} to {}: {e}, rolling back",
+          entry.tmp_name,
+          entry.final_name
+        );
+        let error = fs_retry::map_file_lock_error("reorder", &entry.final_name, e);
+        let error = Self::rollback_vpk_renames_on_failure(addons_path, promoted, error);
+        let error = Self::rollback_vpk_renames_on_failure(addons_path, staged, error);
+        return Err(Self::discard_journal_after_rollback(addons_path, error));
+      }
+
+      promoted.push((entry.final_name.clone(), entry.tmp_name.clone()));
+      log::info!(
+        "Reordered {} -> {} for mod {}",
+        entry.old_name,
+        entry.final_name,
+        entry.mod_id
+      );
+    }
+
+    let mut planned = journal.entries.iter();
+    let mut updated_mappings = Vec::with_capacity(mod_vpk_mapping.len());
     for (mod_id, old_vpk_names) in mod_vpk_mapping {
-      let mut new_vpk_names = Vec::new();
-
-      // For each VPK this mod should have, find the specific VPK file in temp
-      for old_vpk_name in old_vpk_names {
-        // Extract just the filename from the full path
-        let filename = Self::vpk_filename(old_vpk_name);
-
-        let temp_vpk_path = temp_dir.join(&filename);
-
-        if temp_vpk_path.exists() {
-          let new_name = format!("pak{:02}_dir.vpk", current_number);
-          let new_path = addons_path.join(&new_name);
-
-          std::fs::rename(&temp_vpk_path, &new_path)?;
-          new_vpk_names.push(new_name.clone());
-          current_number += 1;
-
-          log::info!("Reordered {filename} -> {new_name} for mod {mod_id}");
-        } else {
-          log::warn!("VPK file {filename} not found in temp directory for mod {mod_id}");
-        }
-      }
-
+      let new_vpk_names = planned
+        .by_ref()
+        .take(old_vpk_names.len())
+        .map(|entry| entry.final_name.clone())
+        .collect();
       updated_mappings.push((mod_id.clone(), new_vpk_names));
-    }
-
-    // Step 3: Restore any orphaned VPKs (VPKs not managed by our mod system)
-    if temp_dir.exists() {
-      // Move any remaining VPKs back to addons directory with sequential numbering
-      for entry in std::fs::read_dir(&temp_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "vpk") {
-          // Find next available number for orphaned VPK
-          let orphaned_name = format!("pak{:02}_dir.vpk", current_number);
-          let orphaned_path = addons_path.join(&orphaned_name);
-
-          std::fs::rename(&path, &orphaned_path)?;
-          current_number += 1;
-
-          if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
-            log::info!("Restored orphaned VPK file: {filename} -> {orphaned_name}");
-          }
-        }
-      }
-
-      std::fs::remove_dir_all(&temp_dir)?;
     }
 
     log::info!("VPK reordering completed successfully");
     Ok(updated_mappings)
+  }
+
+  /// Enabled pak numbers on disk that no reordered mod owns. They belong to
+  /// user-placed VPKs, so the new numbering skips them instead of renaming them.
+  fn unmanaged_vpk_numbers(
+    addons_path: &Path,
+    owned_vpks: &HashSet<String>,
+  ) -> Result<HashSet<u32>, Error> {
+    let mut unmanaged = HashSet::new();
+
+    for entry in fs::read_dir(addons_path)? {
+      let entry = entry?;
+      let path = entry.path();
+
+      if path.is_file()
+        && let Some(filename) = path.file_name().and_then(|n| n.to_str())
+        && let Some(number) = Self::enabled_vpk_number(filename)
+        && !owned_vpks.contains(filename)
+      {
+        log::debug!("Preserving unmanaged VPK during reorder: {filename}");
+        unmanaged.insert(number);
+      }
+    }
+
+    Ok(unmanaged)
+  }
+
+  fn plan_reorder(
+    mod_vpk_mapping: &[(String, Vec<String>)],
+    reserved_numbers: &HashSet<u32>,
+  ) -> Vec<ReorderJournalEntry> {
+    let mut entries = Vec::new();
+    let mut next_number = 1u32;
+
+    for (mod_id, old_vpk_names) in mod_vpk_mapping {
+      for old_vpk_name in old_vpk_names {
+        while reserved_numbers.contains(&next_number) {
+          next_number += 1;
+        }
+
+        entries.push(ReorderJournalEntry {
+          mod_id: mod_id.clone(),
+          old_name: Self::vpk_filename(old_vpk_name),
+          tmp_name: format!("dmm_reorder_{mod_id}_{}.vpk.tmp", entries.len()),
+          final_name: format!("pak{next_number:02}_dir.vpk"),
+        });
+        next_number += 1;
+      }
+    }
+
+    entries
+  }
+
+  /// A completed rollback leaves nothing to recover; an incomplete one keeps the
+  /// journal so the next startup recovery can finish placing the files.
+  fn discard_journal_after_rollback(addons_path: &Path, error: Error) -> Error {
+    if matches!(error, Error::RollbackFailed(_)) {
+      return error;
+    }
+
+    if let Err(e) = ReorderJournal::remove(addons_path) {
+      log::warn!("Failed to remove reorder journal after rollback: {e}");
+    }
+
+    error
   }
 
   fn duplicate_reorder_vpk_assignments(mod_vpk_mapping: &[(String, Vec<String>)]) -> Vec<String> {
@@ -690,7 +750,7 @@ impl VpkManager {
     Self::enabled_vpk_number(filename).is_some()
   }
 
-  fn enabled_vpk_number(filename: &str) -> Option<u32> {
+  pub fn enabled_vpk_number(filename: &str) -> Option<u32> {
     static ENABLED_VPK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
       Regex::new(r"^pak(\d+)_dir\.vpk$").expect("enabled VPK regex must be valid")
     });
@@ -970,7 +1030,120 @@ mod tests {
       "Cannot reorder mods because VPK files are assigned to multiple mods: pak01_dir.vpk -> first, second"
     ));
     assert!(addons_path.join("pak01_dir.vpk").exists());
-    assert!(!addons_path.join("temp_reorder").exists());
+    assert!(!ReorderJournal::exists(addons_path));
+  }
+
+  #[test]
+  fn reorder_journals_the_full_plan_and_leaves_it_for_the_caller() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak01_dir.vpk");
+    write_vpk(addons_path, "pak02_dir.vpk");
+
+    let manager = VpkManager::new();
+    let updated = manager
+      .reorder_vpks(
+        &[
+          ("second".to_string(), vec!["pak02_dir.vpk".to_string()]),
+          ("first".to_string(), vec!["pak01_dir.vpk".to_string()]),
+        ],
+        addons_path,
+      )
+      .unwrap();
+
+    assert_eq!(
+      updated,
+      vec![
+        ("second".to_string(), vec!["pak01_dir.vpk".to_string()]),
+        ("first".to_string(), vec!["pak02_dir.vpk".to_string()]),
+      ]
+    );
+
+    let journal = ReorderJournal::load(addons_path).unwrap().unwrap();
+    assert_eq!(
+      journal.entries,
+      vec![
+        ReorderJournalEntry {
+          mod_id: "second".to_string(),
+          old_name: "pak02_dir.vpk".to_string(),
+          tmp_name: "dmm_reorder_second_0.vpk.tmp".to_string(),
+          final_name: "pak01_dir.vpk".to_string(),
+        },
+        ReorderJournalEntry {
+          mod_id: "first".to_string(),
+          old_name: "pak01_dir.vpk".to_string(),
+          tmp_name: "dmm_reorder_first_1.vpk.tmp".to_string(),
+          final_name: "pak02_dir.vpk".to_string(),
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn reorder_skips_numbers_held_by_unmanaged_vpks() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak01_dir.vpk");
+    fs::write(addons_path.join("pak02_dir.vpk"), b"user placed").unwrap();
+    write_vpk(addons_path, "pak03_dir.vpk");
+
+    let manager = VpkManager::new();
+    let updated = manager
+      .reorder_vpks(
+        &[
+          ("owned-a".to_string(), vec!["pak03_dir.vpk".to_string()]),
+          ("owned-b".to_string(), vec!["pak01_dir.vpk".to_string()]),
+        ],
+        addons_path,
+      )
+      .unwrap();
+
+    assert_eq!(
+      updated,
+      vec![
+        ("owned-a".to_string(), vec!["pak01_dir.vpk".to_string()]),
+        ("owned-b".to_string(), vec!["pak03_dir.vpk".to_string()]),
+      ]
+    );
+    assert_eq!(
+      fs::read(addons_path.join("pak02_dir.vpk")).unwrap(),
+      b"user placed"
+    );
+  }
+
+  #[test]
+  fn reorder_rolls_back_and_clears_the_journal_when_a_promotion_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak03_dir.vpk");
+    write_vpk(addons_path, "pak04_dir.vpk");
+    // Renaming a file onto a directory always fails, so the second promotion
+    // blows up after the first one already moved a file.
+    fs::create_dir(addons_path.join("pak02_dir.vpk")).unwrap();
+
+    let manager = VpkManager::new();
+    let err = manager
+      .reorder_vpks(
+        &[
+          ("first".to_string(), vec!["pak03_dir.vpk".to_string()]),
+          ("second".to_string(), vec!["pak04_dir.vpk".to_string()]),
+        ],
+        addons_path,
+      )
+      .unwrap_err();
+
+    assert!(!matches!(err, Error::RollbackFailed(_)), "{err}");
+    assert!(addons_path.join("pak03_dir.vpk").is_file());
+    assert!(addons_path.join("pak04_dir.vpk").is_file());
+    assert!(!addons_path.join("pak01_dir.vpk").exists());
+    assert!(!ReorderJournal::exists(addons_path));
+    assert!(!fs::read_dir(addons_path).unwrap().any(|entry| {
+      entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".vpk.tmp")
+    }));
   }
 
   #[test]

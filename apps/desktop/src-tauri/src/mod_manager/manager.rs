@@ -8,6 +8,7 @@ use crate::mod_manager::{
   game_config_manager::GameConfigManager,
   game_process_manager::GameProcessManager,
   mod_repository::{Mod, ModRepository},
+  reorder_journal::ReorderJournal,
   steam_manager::SteamManager,
   vpk_manager::{MissingVpkPolicy, VpkManager},
   vpk_manifest::{ProfileVpkManifest, ProfileVpkManifestEntry},
@@ -601,6 +602,7 @@ impl ModManager {
     }
 
     manifest.save(&addons_path)?;
+    ReorderJournal::remove(&addons_path)?;
 
     log::info!("All mods reordered successfully");
     Ok(())
@@ -682,6 +684,7 @@ impl ModManager {
     }
 
     manifest.save(&addons_path)?;
+    ReorderJournal::remove(&addons_path)?;
 
     log::info!("Mod reordering by remote ID completed successfully");
     Ok(updated_mappings)
@@ -770,6 +773,7 @@ impl ModManager {
     }
 
     manifest.save(&addons_path)?;
+    ReorderJournal::remove(&addons_path)?;
 
     log::info!("Successfully reordered {} mods", result_mods.len());
     Ok(result_mods)
