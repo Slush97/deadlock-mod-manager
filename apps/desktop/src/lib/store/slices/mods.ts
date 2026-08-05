@@ -330,13 +330,11 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
     set((state) => ({
       localMods: state.localMods.map((mod) => ({
         ...mod,
-        status:
-          mod.remoteId === remoteId && vpks.length > 0
-            ? ModStatus.Installed
-            : mod.status,
         installedVpks: mod.remoteId === remoteId ? vpks : mod.installedVpks,
         installedFileTree:
-          mod.remoteId === remoteId ? fileTree : mod.installedFileTree,
+          mod.remoteId === remoteId
+            ? (fileTree ?? mod.installedFileTree)
+            : mod.installedFileTree,
       })),
     })),
 
