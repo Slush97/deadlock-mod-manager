@@ -481,15 +481,7 @@ pub async fn register_analyzed_mod(
     mod_manager.get_mod_repository_mut().add_mod(deadlock_mod);
   }
 
-  // Analysis discovers files as-is on disk, so current_vpks = installed_vpks
-  // and original_vpk_names should be cleared (no rename history applies).
-  // Preserve order from any existing manifest entry.
-  manifest.mark_enabled(&mod_id, installed_vpks, Vec::new(), install_order);
-  // mark_enabled skips overwriting original_vpk_names when passed empty,
-  // so explicitly clear stale originals from a previous install.
-  if let Some(entry) = manifest.mods.get_mut(&mod_id) {
-    entry.original_vpk_names.clear();
-  }
+  manifest.record_analyzed(&mod_id, installed_vpks, install_order);
   manifest.save(&addons_path)?;
   log::info!("Persisted analyzed mod {mod_id} to profile manifest");
 

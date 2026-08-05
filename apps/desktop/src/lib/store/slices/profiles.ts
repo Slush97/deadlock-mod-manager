@@ -856,6 +856,19 @@ export const createProfilesSlice: StateCreator<
         // Check if the mod has enabled VPKs
         const hasEnabledVpks = enabledVpksForMod.length > 0;
 
+        // Originals pair with currentVpks/disabledVpks index-wise, so seed them
+        // only when the counts line up; disable_vpks hard-errors otherwise.
+        const selectedTreeNames = (mod.installedFileTree?.files ?? [])
+          .filter((f) => f.is_selected)
+          .map((f) => f.name);
+        const enabledOriginalNames =
+          selectedTreeNames.length === enabledVpksForMod.length
+            ? selectedTreeNames
+            : [];
+        const disabledOriginalNames = disabledVpksForMod.map((vpk) =>
+          vpk.slice(`${mod.remoteId}_`.length),
+        );
+
         if (hasEnabledVpks) {
           // Mod is enabled in this profile
           updatedEnabledMods[mod.remoteId] = {
@@ -882,7 +895,7 @@ export const createProfilesSlice: StateCreator<
             enabled: true,
             currentVpks: enabledVpksForMod,
             disabledVpks: [],
-            originalVpkNames: [],
+            originalVpkNames: enabledOriginalNames,
             order: mod.installOrder ?? null,
           });
         } else {
@@ -901,7 +914,7 @@ export const createProfilesSlice: StateCreator<
             enabled: false,
             currentVpks: [],
             disabledVpks: disabledVpksForMod,
-            originalVpkNames: [],
+            originalVpkNames: disabledOriginalNames,
             order: mod.installOrder ?? null,
           });
         }

@@ -142,6 +142,33 @@ impl ProfileVpkManifest {
     }
   }
 
+  /// Record what addon analysis found on disk. Analysis only reports files
+  /// as-is, so when it reports exactly the VPKs the entry already pairs with
+  /// original names it merely confirms the entry and the rename history must
+  /// survive. Anything else means the entry describes a different install:
+  /// uninstall pairs originals with `current_vpks` index-wise and `disable_vpks`
+  /// hard-errors on a count mismatch, so stale originals would corrupt the
+  /// disable renames.
+  pub fn record_analyzed(
+    &mut self,
+    mod_id: &str,
+    installed_vpks: Vec<String>,
+    order: Option<u32>,
+  ) {
+    let analysis_confirms_entry = self.mods.get(mod_id).is_some_and(|entry| {
+      entry.current_vpks == installed_vpks && entry.original_vpk_names.len() == installed_vpks.len()
+    });
+
+    self.mark_enabled(mod_id, installed_vpks, Vec::new(), order);
+
+    // mark_enabled skips overwriting original_vpk_names when passed empty.
+    if !analysis_confirms_entry
+      && let Some(entry) = self.mods.get_mut(mod_id)
+    {
+      entry.original_vpk_names.clear();
+    }
+  }
+
   pub fn remove_mod(&mut self, mod_id: &str) {
     self.mods.remove(mod_id);
   }
@@ -229,5 +256,68 @@ mod tests {
     assert_eq!(entry.original_vpk_names, vec!["cool_mod.vpk".to_string()]);
     assert_eq!(entry.current_vpks, vec!["pak02_dir.vpk".to_string()]);
     assert_eq!(entry.order, Some(1));
+  }
+
+  #[test]
+  fn record_analyzed_preserves_originals_when_analysis_confirms_the_entry() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(3),
+    );
+
+    manifest.record_analyzed(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      Some(3),
+    );
+
+    let entry = manifest.mods.get("123").unwrap();
+    assert_eq!(
+      entry.original_vpk_names,
+      vec!["a.vpk".to_string(), "b.vpk".to_string()]
+    );
+  }
+
+  #[test]
+  fn record_analyzed_clears_originals_when_disk_no_longer_matches_the_entry() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(3),
+    );
+
+    manifest.record_analyzed("123", vec!["pak01_dir.vpk".to_string()], Some(3));
+
+    let entry = manifest.mods.get("123").unwrap();
+    assert!(entry.original_vpk_names.is_empty());
+    assert_eq!(entry.current_vpks, vec!["pak01_dir.vpk".to_string()]);
+    assert_eq!(entry.order, Some(3));
+  }
+
+  #[test]
+  fn record_analyzed_clears_originals_when_their_count_cannot_pair_with_disk() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(0),
+    );
+
+    manifest.record_analyzed("123", vec!["pak01_dir.vpk".to_string()], Some(0));
+
+    assert!(
+      manifest
+        .mods
+        .get("123")
+        .unwrap()
+        .original_vpk_names
+        .is_empty()
+    );
   }
 }
