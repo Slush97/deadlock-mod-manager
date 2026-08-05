@@ -18,10 +18,15 @@ const VALID_TRANSITIONS: Record<ModStatus, ModStatus[]> = {
   [ModStatus.Downloading]: [
     ModStatus.Extracting,
     ModStatus.Downloaded,
+    ModStatus.Installed,
     ModStatus.FailedToDownload,
     ModStatus.Paused,
   ],
-  [ModStatus.Extracting]: [ModStatus.Downloaded, ModStatus.FailedToDownload],
+  [ModStatus.Extracting]: [
+    ModStatus.Downloaded,
+    ModStatus.Installed,
+    ModStatus.FailedToDownload,
+  ],
   [ModStatus.Paused]: [ModStatus.Downloading, ModStatus.FailedToDownload],
   [ModStatus.Downloaded]: [
     ModStatus.Installing,
@@ -74,8 +79,19 @@ export class ModStatusStateMachine {
       return ok(true);
     }
 
-    // Check if the transition is allowed based on defined valid transitions
-    const allowedTransitions = VALID_TRANSITIONS[currentStatus];
+    // Persisted state can carry a status written by an older build that is no
+    // longer in the enum, so the lookup can miss. Allow the transition instead
+    // of throwing on `undefined.includes`, which would strand the mod forever.
+    const allowedTransitions = VALID_TRANSITIONS[currentStatus] as
+      | ModStatus[]
+      | undefined;
+
+    if (!allowedTransitions) {
+      logger
+        .withMetadata({ currentStatus, targetStatus })
+        .warn("Unknown current status, allowing transition");
+      return ok(true);
+    }
 
     if (!allowedTransitions.includes(targetStatus)) {
       logger
@@ -101,6 +117,6 @@ export class ModStatusStateMachine {
    * @returns Array of valid target statuses
    */
   static getValidTransitions(currentStatus: ModStatus): ModStatus[] {
-    return VALID_TRANSITIONS[currentStatus];
+    return (VALID_TRANSITIONS[currentStatus] as ModStatus[] | undefined) ?? [];
   }
 }
