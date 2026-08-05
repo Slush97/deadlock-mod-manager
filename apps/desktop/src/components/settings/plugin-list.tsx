@@ -20,7 +20,8 @@ export const PluginList = () => {
   const { t } = useTranslation();
   const plugins = getPlugins();
   const navigate = useNavigate();
-  const { togglePlugin, isPluginEnabled } = usePersistedStore();
+  const enabledPlugins = usePersistedStore((s) => s.enabledPlugins);
+  const setEnabledPlugin = usePersistedStore((s) => s.setEnabledPlugin);
   const { data: featureFlags } = useFeatureFlags();
   const [expandedPlugins, setExpandedPlugins] = useState<Set<string>>(
     new Set(),
@@ -124,9 +125,9 @@ export const PluginList = () => {
                 </div>
                 <div className='ml-4 flex items-center gap-2 flex-shrink-0'>
                   <Switch
-                    checked={isPluginEnabled(p.manifest.id)}
-                    onCheckedChange={() => {
-                      togglePlugin(p.manifest.id);
+                    checked={enabledPlugins[p.manifest.id] ?? false}
+                    onCheckedChange={(checked) => {
+                      setEnabledPlugin(p.manifest.id, checked);
                     }}
                     onClick={(e) => e.stopPropagation()}
                     className='data-[state=checked]:bg-primary'

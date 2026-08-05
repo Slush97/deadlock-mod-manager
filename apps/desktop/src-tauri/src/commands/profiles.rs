@@ -608,14 +608,6 @@ pub async fn compact_profile_mod_order(profile_folder: Option<String>) -> Result
   mod_manager.reorder_all_mods_for_profile(profile_folder)
 }
 
-#[tauri::command]
-pub async fn hydrate_mods_from_manifest(
-  profile_folder: Option<String>,
-) -> Result<usize, Error> {
-  let mut mod_manager = MANAGER.lock().unwrap();
-  mod_manager.hydrate_mods_from_manifest(profile_folder)
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedManifestEntry {

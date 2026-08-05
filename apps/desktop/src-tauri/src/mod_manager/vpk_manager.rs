@@ -448,7 +448,6 @@ impl VpkManager {
   fn ensure_existing_vpks_writable_for_removal(
     addons_path: &Path,
     vpk_names: impl IntoIterator<Item = impl AsRef<str>>,
-    label_for_log: &str,
   ) -> Result<(), Error> {
     let mut locked_files: Vec<String> = Vec::new();
 
@@ -460,9 +459,7 @@ impl VpkManager {
           fs::OpenOptions::new().write(true).open(&vpk_path).map(|_| ())
         })
       {
-        log::error!(
-          "Cannot access {label_for_log} for removal (file may be in use): {vpk_name}: {e}"
-        );
+        log::error!("Cannot access VPK for removal (file may be in use): {vpk_name}: {e}");
         locked_files.push(vpk_name.to_string());
       }
     }
@@ -508,7 +505,7 @@ impl VpkManager {
       return Ok(());
     }
 
-    Self::ensure_existing_vpks_writable_for_removal(addons_path, vpk_names, "VPK")?;
+    Self::ensure_existing_vpks_writable_for_removal(addons_path, vpk_names)?;
 
     // All files are accessible, safe to delete
     for vpk_name in vpk_names {

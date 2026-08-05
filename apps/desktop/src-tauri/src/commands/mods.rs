@@ -132,15 +132,6 @@ pub async fn purge_mod(
 }
 
 #[tauri::command]
-pub async fn reorder_mods(
-  mod_order_data: Vec<(String, u32)>,
-  profile_folder: Option<String>,
-) -> Result<Vec<Mod>, Error> {
-  let mut mod_manager = MANAGER.lock().unwrap();
-  mod_manager.reorder_mods(mod_order_data, profile_folder)
-}
-
-#[tauri::command]
 pub async fn reorder_mods_by_remote_id(
   mod_order_data: Vec<(String, Vec<String>, u32)>,
   profile_folder: Option<String>,
