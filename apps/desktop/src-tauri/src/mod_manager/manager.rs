@@ -10,7 +10,7 @@ use crate::mod_manager::{
   mod_repository::{Mod, ModRepository},
   reorder_journal::ReorderJournal,
   steam_manager::SteamManager,
-  vpk_manager::{MissingVpkPolicy, StagedVpk, VpkManager},
+  vpk_manager::{MissingVpkPolicy, StagedVpk, VpkManager, VpkPlacement},
   vpk_manifest::{ProfileVpkManifest, ProfileVpkManifestEntry},
 };
 use log;
@@ -358,6 +358,7 @@ impl ModManager {
     &mut self,
     mut deadlock_mod: Mod,
     profile_folder: Option<String>,
+    placement: VpkPlacement,
   ) -> Result<Mod, Error> {
     log::info!(
       "Starting installation (enable) of mod: {} (profile: {profile_folder:?})",
@@ -409,7 +410,7 @@ impl ModManager {
     let installed_vpks =
       self
         .vpk_manager
-        .enable_vpks(&addons_path, &deadlock_mod.id, &prefixed_vpks)?;
+        .enable_vpks(&addons_path, &deadlock_mod.id, &prefixed_vpks, placement)?;
 
     deadlock_mod.installed_vpks = installed_vpks;
     deadlock_mod.original_vpk_names = prefixed_vpks
@@ -453,12 +454,6 @@ impl ModManager {
       deadlock_mod.install_order,
     );
     manifest.save(&addons_path)?;
-
-    // If the mod has an install order, trigger a reorder to maintain correct sequence
-    if deadlock_mod.install_order.is_some() {
-      log::info!("Mod has install order, triggering reorder to maintain sequence");
-      self.reorder_all_mods_for_profile(profile_folder)?;
-    }
 
     log::info!("Mod installation (enable) completed successfully");
     Ok(deadlock_mod)
@@ -542,6 +537,16 @@ impl ModManager {
       update.mod_id
     );
 
+    // The pak numbers the outgoing version occupies are where the new files go,
+    // so an update never moves a mod in the load order. A version with more VPKs
+    // than the last one gets the surplus appended.
+    let mut vacated_numbers: Vec<u32> = old_vpks
+      .iter()
+      .filter_map(|name| VpkManager::enabled_vpk_number(name))
+      .collect();
+    vacated_numbers.sort_unstable();
+    vacated_numbers.dedup();
+
     // Pre-checks every file for write access before deleting any, so a locked
     // VPK aborts here with the old install still whole.
     self.vpk_manager.remove_vpks(&old_vpks, &addons_path)?;
@@ -567,12 +572,13 @@ impl ModManager {
         is_map: update.is_map,
         installed_vpks: Vec::new(),
         file_tree: Some(file_tree),
-        // Handing install_mod the order would make it renumber every pak in the
-        // profile once per updated mod; the order is restored below instead.
+        // The manifest entry was removed with the old files, so the captured
+        // order is written back below rather than through install_mod.
         install_order: None,
         original_vpk_names: Vec::new(),
       },
       profile_folder,
+      VpkPlacement::Reuse(vacated_numbers),
     )?;
 
     if install_order.is_some() {
@@ -2344,6 +2350,103 @@ mod tests {
     assert!(outside.join("keep.txt").exists());
   }
 
+  fn installable(mod_id: &str, install_order: Option<u32>) -> Mod {
+    Mod {
+      id: mod_id.to_string(),
+      name: "Cool Mod".to_string(),
+      is_map: false,
+      installed_vpks: Vec::new(),
+      file_tree: None,
+      install_order,
+      original_vpk_names: Vec::new(),
+    }
+  }
+
+  fn two_mod_profile(addons_path: &Path) {
+    write_vpk(addons_path, "pak01_dir.vpk");
+    write_vpk(addons_path, "pak02_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.mark_enabled(
+      "second",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["second.vpk".to_string()],
+      Some(1),
+    );
+    manifest.save(addons_path).unwrap();
+  }
+
+  #[test]
+  fn install_appends_after_the_last_pak_and_records_the_order_it_was_given() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    two_mod_profile(&addons_path);
+    write_vpk(&addons_path, "650634_new.vpk");
+
+    let mut manager = test_manager(game.path());
+    let installed = manager
+      .install_mod(installable("650634", Some(2)), None, VpkPlacement::Append)
+      .unwrap();
+
+    assert_eq!(installed.installed_vpks, vec!["pak03_dir.vpk".to_string()]);
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["650634"].order, Some(2));
+    // Installing renumbers nothing: the mods already in the profile keep both
+    // their files and their recorded order.
+    assert_eq!(
+      saved.mods["first"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+    assert_eq!(saved.mods["first"].order, Some(0));
+    assert_eq!(
+      saved.mods["second"].current_vpks,
+      vec!["pak02_dir.vpk".to_string()]
+    );
+    assert_eq!(saved.mods["second"].order, Some(1));
+  }
+
+  /// A purge that could not delete every file leaves a hole in the pak
+  /// sequence. Filling it would put the new mod ahead of mods its manifest
+  /// order says it comes after.
+  #[test]
+  fn install_does_not_fill_the_hole_a_failed_purge_left_behind() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    write_vpk(&addons_path, "pak03_dir.vpk");
+    write_vpk(&addons_path, "650634_new.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.mark_enabled(
+      "last",
+      vec!["pak03_dir.vpk".to_string()],
+      vec!["last.vpk".to_string()],
+      Some(2),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    let installed = manager
+      .install_mod(installable("650634", Some(3)), None, VpkPlacement::Append)
+      .unwrap();
+
+    assert_eq!(installed.installed_vpks, vec!["pak04_dir.vpk".to_string()]);
+    assert!(!addons_path.join("pak02_dir.vpk").exists());
+  }
+
   fn stage(addons_path: &Path, mod_id: &str, original: &str, bytes: &[u8]) {
     fs::write(
       addons_path.join(VpkManager::staged_vpk_name(mod_id, original)),
@@ -2571,6 +2674,115 @@ mod tests {
     assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"new a");
     assert!(!addons_path.join("pak05_dir.vpk").exists());
     assert!(!addons_path.join("123_extra.vpk").exists());
+  }
+
+  /// pak01 / pak02 / pak03, with the mod under test sitting in the middle.
+  fn sandwiched_profile(addons_path: &Path, middle_vpks: &[&str], middle_originals: &[&str]) {
+    fs::write(addons_path.join("pak01_dir.vpk"), b"first").unwrap();
+    for (index, vpk) in middle_vpks.iter().enumerate() {
+      fs::write(addons_path.join(vpk), format!("middle {index}")).unwrap();
+    }
+    fs::write(addons_path.join("pak09_dir.vpk"), b"last").unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.mark_enabled(
+      "123",
+      middle_vpks.iter().map(|v| (*v).to_string()).collect(),
+      middle_originals.iter().map(|v| (*v).to_string()).collect(),
+      Some(1),
+    );
+    manifest.mark_enabled(
+      "last",
+      vec!["pak09_dir.vpk".to_string()],
+      vec!["last.vpk".to_string()],
+      Some(2),
+    );
+    manifest.save(addons_path).unwrap();
+  }
+
+  #[test]
+  fn staged_update_keeps_the_mod_on_the_pak_numbers_it_already_held() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    sandwiched_profile(&addons_path, &["pak02_dir.vpk"], &["a.vpk"]);
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    let mut manager = test_manager(game.path());
+    let installed = manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap();
+
+    assert_eq!(installed.installed_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert_eq!(fs::read(addons_path.join("pak02_dir.vpk")).unwrap(), b"new a");
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["123"].order, Some(1));
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"first");
+    assert_eq!(fs::read(addons_path.join("pak09_dir.vpk")).unwrap(), b"last");
+  }
+
+  /// The extra file cannot take a number another mod owns, so it appends; the
+  /// mod itself still starts where it did.
+  #[test]
+  fn staged_update_with_more_vpks_keeps_its_slot_and_appends_the_surplus() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    sandwiched_profile(&addons_path, &["pak02_dir.vpk"], &["a.vpk"]);
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    stage(&addons_path, "123", "b.vpk", b"new b");
+    let staged = vec![staged_vpk("a.vpk"), staged_vpk("b.vpk")];
+
+    let mut manager = test_manager(game.path());
+    let installed = manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap();
+
+    assert_eq!(
+      installed.installed_vpks,
+      vec!["pak02_dir.vpk".to_string(), "pak10_dir.vpk".to_string()]
+    );
+    assert_eq!(fs::read(addons_path.join("pak02_dir.vpk")).unwrap(), b"new a");
+    assert_eq!(fs::read(addons_path.join("pak10_dir.vpk")).unwrap(), b"new b");
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["123"].order, Some(1));
+    assert_eq!(fs::read(addons_path.join("pak09_dir.vpk")).unwrap(), b"last");
+  }
+
+  #[test]
+  fn staged_update_with_fewer_vpks_keeps_the_lowest_number_it_held() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    sandwiched_profile(
+      &addons_path,
+      &["pak02_dir.vpk", "pak03_dir.vpk"],
+      &["a.vpk", "b.vpk"],
+    );
+
+    stage(&addons_path, "123", "a.vpk", b"new a");
+    let staged = vec![staged_vpk("a.vpk")];
+
+    let mut manager = test_manager(game.path());
+    let installed = manager
+      .apply_staged_update(staged_update("123", &staged), None)
+      .unwrap();
+
+    assert_eq!(installed.installed_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert_eq!(fs::read(addons_path.join("pak02_dir.vpk")).unwrap(), b"new a");
+    assert!(!addons_path.join("pak03_dir.vpk").exists());
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["123"].order, Some(1));
+    assert_eq!(fs::read(addons_path.join("pak09_dir.vpk")).unwrap(), b"last");
   }
 
   #[test]

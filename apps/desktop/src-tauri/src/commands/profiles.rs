@@ -2,6 +2,7 @@ use crate::app_runtime::AppHandle;
 use crate::download_manager::DownloadTask;
 use crate::errors::Error;
 use crate::mod_manager::manager::ReorderRecoveryReport;
+use crate::mod_manager::vpk_manager::VpkPlacement;
 use crate::mod_manager::vpk_manifest::ProfileVpkManifest;
 use crate::mod_manager::Mod;
 use serde::Deserialize;
@@ -525,7 +526,11 @@ pub async fn import_profile_batch(
         original_vpk_names: Vec::new(),
       };
 
-      mod_manager.install_mod(deadlock_mod, Some(final_profile_folder.clone()))
+      mod_manager.install_mod(
+        deadlock_mod,
+        Some(final_profile_folder.clone()),
+        VpkPlacement::Append,
+      )
     };
 
     match install_result {

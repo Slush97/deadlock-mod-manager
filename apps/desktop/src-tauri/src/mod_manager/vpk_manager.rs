@@ -37,6 +37,18 @@ pub struct VpkRemovalOutcome {
   pub failed: Vec<String>,
 }
 
+/// Where newly enabled VPK files land in the pak sequence.
+pub enum VpkPlacement {
+  /// Put them after everything already enabled. Filling a gap instead would
+  /// drop a fresh install into the hole a failed purge left behind and make it
+  /// load ahead of the mods its manifest order puts it after.
+  Append,
+  /// Hand out these pak numbers first, in order, skipping any that are still
+  /// occupied; whatever they do not cover appends. Lets an update land back on
+  /// the numbers its previous version just vacated.
+  Reuse(Vec<u32>),
+}
+
 /// How to handle enabled VPK files that are recorded but missing on disk.
 pub enum MissingVpkPolicy {
   /// Fail if any recorded enabled VPK file is missing (variant switch, swap).
@@ -57,16 +69,15 @@ impl VpkManager {
     }
   }
 
-  pub fn find_next_available_vpk_number(&self, addons_path: &Path) -> Result<u32, Error> {
+  fn used_vpk_numbers(addons_path: &Path) -> Result<HashSet<u32>, Error> {
+    let mut used_numbers = HashSet::new();
+
     if !addons_path.exists() {
-      return Ok(1);
+      return Ok(used_numbers);
     }
 
-    let mut used_numbers = std::collections::HashSet::new();
-
     for entry in fs::read_dir(addons_path)? {
-      let entry = entry?;
-      let path = entry.path();
+      let path = entry?.path();
 
       if path.is_file()
         && path.extension().is_some_and(|ext| ext == "vpk")
@@ -77,13 +88,7 @@ impl VpkManager {
       }
     }
 
-    // Find first available number starting from 1
-    let mut next_number = 1u32;
-    while used_numbers.contains(&next_number) {
-      next_number += 1;
-    }
-
-    Ok(next_number)
+    Ok(used_numbers)
   }
 
   pub fn reorder_vpks(
@@ -870,10 +875,18 @@ impl VpkManager {
     addons_path: &Path,
     mod_id: &str,
     prefixed_vpks: &[String],
+    placement: VpkPlacement,
   ) -> Result<Vec<String>, Error> {
     if prefixed_vpks.is_empty() {
       return Ok(Vec::new());
     }
+
+    let mut used_numbers = Self::used_vpk_numbers(addons_path)?;
+    let mut reserved = match placement {
+      VpkPlacement::Append => Vec::new(),
+      VpkPlacement::Reuse(numbers) => numbers,
+    }
+    .into_iter();
 
     // Track successful renames so we can roll back on partial failure
     let mut renamed: Vec<(String, String)> = Vec::new();
@@ -885,8 +898,11 @@ impl VpkManager {
         continue;
       }
 
-      // Find next available number (fills gaps)
-      let next_number = self.find_next_available_vpk_number(addons_path)?;
+      let next_number = reserved
+        .find(|number| !used_numbers.contains(number))
+        .unwrap_or_else(|| used_numbers.iter().copied().max().map_or(1, |max| max + 1));
+      used_numbers.insert(next_number);
+
       let new_name = format!("pak{next_number:02}_dir.vpk");
       let new_path = addons_path.join(&new_name);
 
@@ -1125,6 +1141,15 @@ impl VpkManager {
       )?
     };
 
+    // Changing which files of a mod are enabled must not change where the mod
+    // loads, so the new selection reclaims the numbers the old one just freed.
+    let mut vacated_numbers: Vec<u32> = current_installed_vpks
+      .iter()
+      .filter_map(|name| Self::enabled_vpk_number(&Self::vpk_filename(name)))
+      .collect();
+    vacated_numbers.sort_unstable();
+    vacated_numbers.dedup();
+
     let prefixed_to_enable: Vec<String> = new_selection_original_names
       .iter()
       .map(|name| format!("{mod_id}_{name}"))
@@ -1136,7 +1161,12 @@ impl VpkManager {
           "Selected VPK not found for mod {mod_id}: {prefixed}, restoring previous state"
         );
         if !previously_prefixed.is_empty()
-          && let Err(restore_err) = self.enable_vpks(addons_path, mod_id, &previously_prefixed)
+          && let Err(restore_err) = self.enable_vpks(
+            addons_path,
+            mod_id,
+            &previously_prefixed,
+            VpkPlacement::Reuse(vacated_numbers.clone()),
+          )
         {
           log::error!("Failed to restore previous state for mod {mod_id}: {restore_err}");
         }
@@ -1144,14 +1174,24 @@ impl VpkManager {
       }
     }
 
-    match self.enable_vpks(addons_path, mod_id, &prefixed_to_enable) {
+    match self.enable_vpks(
+      addons_path,
+      mod_id,
+      &prefixed_to_enable,
+      VpkPlacement::Reuse(vacated_numbers.clone()),
+    ) {
       Ok(installed) => Ok(installed),
       Err(e) => {
         log::error!(
           "Failed to enable selected VPKs for mod {mod_id}: {e}, restoring previous state"
         );
         if !previously_prefixed.is_empty()
-          && let Err(restore_err) = self.enable_vpks(addons_path, mod_id, &previously_prefixed)
+          && let Err(restore_err) = self.enable_vpks(
+            addons_path,
+            mod_id,
+            &previously_prefixed,
+            VpkPlacement::Reuse(vacated_numbers),
+          )
         {
           log::error!("Failed to restore previous state for mod {mod_id}: {restore_err}");
         }
@@ -1598,8 +1638,8 @@ mod tests {
         .is_empty()
     );
     assert_eq!(
-      manager.find_next_available_vpk_number(addons_path).unwrap(),
-      2
+      VpkManager::used_vpk_numbers(addons_path).unwrap(),
+      HashSet::from([1])
     );
     assert_eq!(
       VpkManager::enabled_vpk_number("dmm_staged_123_a.vpk.part"),

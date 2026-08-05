@@ -5,7 +5,7 @@ use crate::errors::Error;
 use crate::mod_manager::archive_extractor::ArchiveExtractor;
 use crate::mod_manager::file_tree::{ModFile, ModFileTree};
 use crate::mod_manager::filesystem_helper::FileSystemHelper;
-use crate::mod_manager::vpk_manager::{MissingVpkPolicy, VpkManager};
+use crate::mod_manager::vpk_manager::{MissingVpkPolicy, VpkManager, VpkPlacement};
 use crate::mod_manager::vpk_manifest::ProfileVpkManifest;
 use crate::mod_manager::Mod;
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,7 @@ fn validate_download_url(url: &str) -> Result<(), Error> {
 #[tauri::command]
 pub async fn install_mod(deadlock_mod: Mod, profile_folder: Option<String>) -> Result<Mod, Error> {
   let mut mod_manager = MANAGER.lock().unwrap();
-  mod_manager.install_mod(deadlock_mod, profile_folder)
+  mod_manager.install_mod(deadlock_mod, profile_folder, VpkPlacement::Append)
 }
 
 #[tauri::command]
@@ -1052,6 +1052,15 @@ pub async fn switch_mod_download_variant(
   let vpk_manager = VpkManager::new();
   let prefix = format!("{mod_id}_");
 
+  // Switching variant swaps the files under a mod, not its place in the load
+  // order, so the new VPKs go back onto the numbers the old ones release.
+  let mut vacated_numbers: Vec<u32> = current_installed_vpks
+    .iter()
+    .filter_map(|name| VpkManager::enabled_vpk_number(name))
+    .collect();
+  vacated_numbers.sort_unstable();
+  vacated_numbers.dedup();
+
   if !current_installed_vpks.is_empty() {
     vpk_manager.disable_vpks(
       &addons_path,
@@ -1071,7 +1080,12 @@ pub async fn switch_mod_download_variant(
     log::info!("Staged VPK {original} -> {}", dest.display());
   }
 
-  let new_installed_vpks = match vpk_manager.enable_vpks(&addons_path, &mod_id, &prefixed_names) {
+  let new_installed_vpks = match vpk_manager.enable_vpks(
+    &addons_path,
+    &mod_id,
+    &prefixed_names,
+    VpkPlacement::Reuse(vacated_numbers.clone()),
+  ) {
     Ok(installed) => installed,
     Err(e) => {
       log::error!("Failed to enable new VPKs for variant switch: {e}, restoring previous state");
@@ -1080,7 +1094,12 @@ pub async fn switch_mod_download_variant(
           .iter()
           .map(|name| format!("{mod_id}_{name}"))
           .collect();
-        if let Err(restore_err) = vpk_manager.enable_vpks(&addons_path, &mod_id, &old_prefixed) {
+        if let Err(restore_err) = vpk_manager.enable_vpks(
+          &addons_path,
+          &mod_id,
+          &old_prefixed,
+          VpkPlacement::Reuse(vacated_numbers),
+        ) {
           log::error!("Failed to restore previous VPKs for mod {mod_id}: {restore_err}");
         }
       }
