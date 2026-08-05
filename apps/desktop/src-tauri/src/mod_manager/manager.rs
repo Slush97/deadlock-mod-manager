@@ -26,6 +26,7 @@ const UNORDERED_FALLBACK_ORDER: u32 = u32::MAX;
 #[serde(rename_all = "camelCase")]
 pub struct ReorderRecoveryReport {
   pub restored_vpks: Vec<String>,
+  pub swept_staged_files: Vec<String>,
   pub manifest_updated: bool,
 }
 
@@ -896,6 +897,9 @@ impl ModManager {
     }
 
     report.restored_vpks = self.vpk_manager.recover_legacy_reorder_dir(&addons_path)?;
+    // An update that died between staging and the swap leaves `.part` files no
+    // other cleanup path can see, so this is the only place they are reaped.
+    report.swept_staged_files = self.vpk_manager.sweep_staged_vpks(&addons_path)?;
 
     if !ReorderJournal::exists(&addons_path) && report.restored_vpks.is_empty() {
       return Ok(report);
@@ -2302,5 +2306,27 @@ mod tests {
     assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"new a");
     assert!(!addons_path.join("pak05_dir.vpk").exists());
     assert!(!addons_path.join("123_extra.vpk").exists());
+  }
+
+  #[test]
+  fn recovery_sweeps_orphaned_staged_files_and_leaves_live_vpks_alone() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"live").unwrap();
+    stage(&addons_path, "123", "a.vpk", b"abandoned");
+    stage(&addons_path, "456", "b.vpk", b"abandoned");
+
+    let mut manager = test_manager(game.path());
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert_eq!(
+      report.swept_staged_files,
+      vec![
+        "dmm_staged_123_a.vpk.part".to_string(),
+        "dmm_staged_456_b.vpk.part".to_string(),
+      ]
+    );
+    assert!(report.restored_vpks.is_empty());
+    assert_eq!(fs::read(addons_path.join("pak01_dir.vpk")).unwrap(), b"live");
   }
 }

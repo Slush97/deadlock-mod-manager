@@ -747,6 +747,35 @@ impl VpkManager {
     }
   }
 
+  /// Remove staging artifacts stranded by an update that died mid-flight. They
+  /// are invisible to `clear_all_vpks`' `.vpk` filter, so nothing else reaps them.
+  pub fn sweep_staged_vpks(&self, addons_path: &Path) -> Result<Vec<String>, Error> {
+    if !addons_path.exists() {
+      return Ok(Vec::new());
+    }
+
+    let mut swept = Vec::new();
+    for entry in fs::read_dir(addons_path)? {
+      let path = entry?.path();
+
+      if path.is_file()
+        && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        && file_name.starts_with(STAGED_VPK_PREFIX)
+        && file_name.ends_with(STAGED_VPK_SUFFIX)
+      {
+        if let Err(e) = fs::remove_file(&path) {
+          log::warn!("Failed to sweep orphaned staged VPK {file_name}: {e}");
+          continue;
+        }
+        log::info!("Swept orphaned staged VPK: {file_name}");
+        swept.push(file_name.to_string());
+      }
+    }
+
+    swept.sort();
+    Ok(swept)
+  }
+
   /// Helper method to recursively collect VPK files
   fn collect_vpks_from_dir(
     &self,
@@ -1575,5 +1604,24 @@ mod tests {
         .join(VpkManager::staged_vpk_name("123", "a.vpk"))
         .exists()
     );
+  }
+
+  #[test]
+  fn sweeping_removes_only_staging_artifacts() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak01_dir.vpk");
+    write_vpk(addons_path, "123_disabled.vpk");
+    fs::write(
+      addons_path.join(VpkManager::staged_vpk_name("123", "a.vpk")),
+      b"staged",
+    )
+    .unwrap();
+
+    let swept = VpkManager::new().sweep_staged_vpks(addons_path).unwrap();
+
+    assert_eq!(swept, vec!["dmm_staged_123_a.vpk.part".to_string()]);
+    assert!(addons_path.join("pak01_dir.vpk").is_file());
+    assert!(addons_path.join("123_disabled.vpk").is_file());
   }
 }
