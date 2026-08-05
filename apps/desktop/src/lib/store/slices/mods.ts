@@ -294,37 +294,52 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
     set((state) => applyToModsAndActiveProfile(state, updateMods));
   },
 
+  // The mod's archive directory is global on disk, so deleting it is global
+  // too: leaving the entry in other profiles only produces mods that claim to
+  // be installed with no files behind them. Per-profile presence is expressed
+  // by enable/disable, not by ghost entries.
   removeMod: (remoteId) =>
     set((state) => {
-      const newProgress = { ...state.modProgress };
-      delete newProgress[remoteId];
+      const modProgress = { ...state.modProgress };
+      delete modProgress[remoteId];
 
-      const { activeProfileId, profiles } = state;
-      const currentProfile = profiles[activeProfileId];
-
-      if (currentProfile) {
-        const updatedProfile = {
-          ...currentProfile,
-          mods: currentProfile.mods.filter((mod) => mod.remoteId !== remoteId),
-        };
-
-        return {
-          localMods: state.localMods.filter((mod) => mod.remoteId !== remoteId),
-          modProgress: newProgress,
-          profiles: {
-            ...state.profiles,
-            [activeProfileId]: updatedProfile,
-          },
-        };
-      }
+      const perItemNSFWOverrides = { ...state.perItemNSFWOverrides };
+      delete perItemNSFWOverrides[remoteId];
 
       return {
         localMods: state.localMods.filter((mod) => mod.remoteId !== remoteId),
-        modProgress: newProgress,
+        modProgress,
+        perItemNSFWOverrides,
+        favorites: state.favorites.filter((id) => id !== remoteId),
+        profiles: Object.fromEntries(
+          Object.entries(state.profiles).map(([profileId, profile]) => {
+            const { [remoteId]: _removed, ...enabledMods } =
+              profile.enabledMods;
+            return [
+              profileId,
+              {
+                ...profile,
+                enabledMods,
+                mods: profile.mods.filter((mod) => mod.remoteId !== remoteId),
+              },
+            ];
+          }),
+        ),
       };
     }),
 
-  clearMods: () => set({ localMods: [], modProgress: {} }),
+  clearMods: () =>
+    set((state) => ({
+      localMods: [],
+      modProgress: {},
+      favorites: [],
+      profiles: Object.fromEntries(
+        Object.entries(state.profiles).map(([profileId, profile]) => [
+          profileId,
+          { ...profile, enabledMods: {}, mods: [] },
+        ]),
+      ),
+    })),
 
   setModProgress: (remoteId, progress) =>
     set((state) => ({

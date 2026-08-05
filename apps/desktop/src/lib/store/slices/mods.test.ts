@@ -232,3 +232,58 @@ describe("dual writes to the active profile", () => {
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
   });
 });
+
+describe("removeMod", () => {
+  beforeEach(() => {
+    seed([makeMod("1"), makeMod("2")], {
+      other: [makeMod("1"), makeMod("3")],
+    });
+    usePersistedStore.setState({
+      favorites: ["1", "2"],
+      perItemNSFWOverrides: { "1": true, "2": false },
+      modProgress: { "1": { percentage: 50 } },
+    });
+  });
+
+  it("removes the mod from every profile's mods and enabledMods", () => {
+    usePersistedStore.getState().removeMod("1");
+
+    expect(
+      usePersistedStore.getState().localMods.map((m) => m.remoteId),
+    ).toEqual(["2"]);
+    expect(activeProfileMods().map((m) => m.remoteId)).toEqual(["2"]);
+    expect(profileMods("other").map((m) => m.remoteId)).toEqual(["3"]);
+
+    const profiles = usePersistedStore.getState().profiles;
+    expect(profiles[profileId("default")].enabledMods["1"]).toBeUndefined();
+    expect(profiles[profileId("other")].enabledMods["1"]).toBeUndefined();
+    expect(profiles[profileId("other")].enabledMods["3"]).toBeDefined();
+  });
+
+  it("removes the satellite state keyed by the mod", () => {
+    usePersistedStore.getState().removeMod("1");
+
+    const state = usePersistedStore.getState();
+    expect(state.favorites).toEqual(["2"]);
+    expect(state.perItemNSFWOverrides).toEqual({ "2": false });
+    expect(state.modProgress["1"]).toBeUndefined();
+  });
+});
+
+describe("clearMods", () => {
+  it("clears mods, enabledMods and favorites across every profile", () => {
+    seed([makeMod("1"), makeMod("2")], { other: [makeMod("3")] });
+    usePersistedStore.setState({ favorites: ["1", "3"] });
+
+    usePersistedStore.getState().clearMods();
+
+    const state = usePersistedStore.getState();
+    expect(state.localMods).toEqual([]);
+    expect(state.favorites).toEqual([]);
+    expect(state.modProgress).toEqual({});
+    for (const profile of Object.values(state.profiles)) {
+      expect(profile.mods).toEqual([]);
+      expect(profile.enabledMods).toEqual({});
+    }
+  });
+});
