@@ -71,8 +71,8 @@ const createDefaultProfile = (): ModProfile => ({
   id: DEFAULT_PROFILE_ID,
   name: DEFAULT_PROFILE_NAME,
   description: "The default mod profile",
-  createdAt: new Date(),
-  lastUsed: new Date(),
+  createdAt: new Date().toISOString(),
+  lastUsed: new Date().toISOString(),
   enabledMods: {},
   isDefault: true,
   folderName: null,
@@ -215,7 +215,7 @@ export const createProfilesSlice: StateCreator<
         id: profileId,
         name: name.trim(),
         description: description?.trim(),
-        createdAt: new Date(),
+        createdAt: new Date().toISOString(),
         enabledMods: {},
         isDefault: false,
         folderName: folderName,
@@ -278,7 +278,7 @@ export const createProfilesSlice: StateCreator<
           .info("Deleted profile folder");
       }
 
-      const deletedAt = new Date();
+      const deletedAt = new Date().toISOString();
 
       set((state) => {
         const deletedProfile = state.profiles[profileId] ?? profile;
@@ -454,7 +454,7 @@ export const createProfilesSlice: StateCreator<
         return state;
       }
 
-      const now = new Date();
+      const now = new Date().toISOString();
       const updateActiveLocalMods = state.activeProfileId === profileId;
       const nextProfileMods = [...profile.mods];
       const profileIndexesByRemoteId = new Map(
@@ -588,7 +588,7 @@ export const createProfilesSlice: StateCreator<
         })
         .info("Successfully switched profile gameinfo.gi path");
 
-      const now = new Date();
+      const now = new Date().toISOString();
       set((state) => ({
         activeProfileId: profileId,
         profiles: {
@@ -631,7 +631,7 @@ export const createProfilesSlice: StateCreator<
     const profileEntry: ModProfileEntry = {
       remoteId,
       enabled,
-      lastModified: new Date(),
+      lastModified: new Date().toISOString(),
     };
 
     set((state) => ({
@@ -681,33 +681,14 @@ export const createProfilesSlice: StateCreator<
       if (a.isDefault) return -1;
       if (b.isDefault) return 1;
 
-      // Handle lastUsed being a Date or string (from deserialization)
-      const aLastUsed = a.lastUsed
-        ? typeof a.lastUsed === "string"
-          ? new Date(a.lastUsed).getTime()
-          : a.lastUsed.getTime()
-        : 0;
-      const bLastUsed = b.lastUsed
-        ? typeof b.lastUsed === "string"
-          ? new Date(b.lastUsed).getTime()
-          : b.lastUsed.getTime()
-        : 0;
+      const aLastUsed = a.lastUsed ? Date.parse(a.lastUsed) : 0;
+      const bLastUsed = b.lastUsed ? Date.parse(b.lastUsed) : 0;
 
       if (aLastUsed !== bLastUsed) {
         return bLastUsed - aLastUsed; // Most recently used first
       }
 
-      // Handle createdAt being a Date or string (from deserialization)
-      const aCreated =
-        typeof a.createdAt === "string"
-          ? new Date(a.createdAt).getTime()
-          : a.createdAt.getTime();
-      const bCreated =
-        typeof b.createdAt === "string"
-          ? new Date(b.createdAt).getTime()
-          : b.createdAt.getTime();
-
-      return bCreated - aCreated; // Most recently created first
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt); // Most recently created first
     });
   },
 
@@ -837,7 +818,7 @@ export const createProfilesSlice: StateCreator<
             updatedEnabledMods[mod.remoteId] = {
               remoteId: mod.remoteId,
               enabled: true,
-              lastModified: new Date(),
+              lastModified: new Date().toISOString(),
             };
 
             updatedLocalMods.push({
@@ -913,7 +894,7 @@ export const createProfilesSlice: StateCreator<
           updatedEnabledMods[mod.remoteId] = {
             remoteId: mod.remoteId,
             enabled: true,
-            lastModified: new Date(),
+            lastModified: new Date().toISOString(),
           };
 
           if (mod.status === ModStatus.Downloaded) {
@@ -1051,7 +1032,7 @@ export const createProfilesSlice: StateCreator<
           installOrder: isEnabled
             ? (entry.order ?? restoredMods.length)
             : undefined,
-          downloadedAt: new Date(),
+          downloadedAt: new Date().toISOString(),
         };
 
         restoredMods.push(restoredMod);
@@ -1060,7 +1041,7 @@ export const createProfilesSlice: StateCreator<
           enabledMods[modId] = {
             remoteId: modId,
             enabled: true,
-            lastModified: new Date(),
+            lastModified: new Date().toISOString(),
           };
         }
 
@@ -1195,8 +1176,8 @@ export const createProfilesSlice: StateCreator<
                 id: profileId,
                 name: displayName,
                 description: RECOVERED_PROFILE_DESCRIPTION,
-                createdAt: new Date(),
-                lastUsed: new Date(),
+                createdAt: new Date().toISOString(),
+                lastUsed: new Date().toISOString(),
                 enabledMods: {},
                 isDefault: false,
                 folderName,

@@ -139,7 +139,7 @@ export const ProfileManagerDialog = ({
     }
   };
 
-  const formatDate = (date: Date | undefined) => {
+  const formatDate = (date: string | undefined) => {
     if (!date) return t("common.never");
     return new Intl.DateTimeFormat(undefined, {
       dateStyle: "short",

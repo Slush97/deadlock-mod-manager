@@ -8,7 +8,7 @@ const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
     remoteId,
     name: `Mod ${remoteId}`,
     status: ModStatus.Installed,
-    downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+    downloadedAt: "2026-01-01T00:00:00.000Z",
     ...overrides,
   }) as LocalMod;
 

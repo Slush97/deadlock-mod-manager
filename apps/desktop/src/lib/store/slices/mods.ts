@@ -156,7 +156,9 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
         ...additional,
         downloadedAt:
           additional?.downloadedAt ??
-          (effectiveStatus !== ModStatus.Downloading ? new Date() : undefined),
+          (effectiveStatus !== ModStatus.Downloading
+            ? new Date().toISOString()
+            : undefined),
         selectedDownloads: additional?.selectedDownloads,
       };
 
@@ -212,7 +214,7 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
       const newMod = {
         ...mod,
         status: markAsInstalled ? ModStatus.Installed : ModStatus.Downloaded,
-        downloadedAt: new Date(),
+        downloadedAt: new Date().toISOString(),
         installedVpks: markAsInstalled ? [fileName] : [],
         installOrder: markAsInstalled ? maxOrder + 1 : undefined,
         installedFileTree:
@@ -248,7 +250,7 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
         const profileEntry = {
           remoteId: mod.remoteId,
           enabled: true,
-          lastModified: new Date(),
+          lastModified: new Date().toISOString(),
         };
 
         const updatedProfile = {
@@ -293,7 +295,7 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
       return;
     }
 
-    const now = new Date();
+    const now = new Date().toISOString();
     // `downloadedAt` is the update-check baseline, so it may only move when new
     // files land. Uninstall, disable-all and the launch-time map disable all
     // walk Installed -> Downloaded without touching the archive, which is why
@@ -319,7 +321,7 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
 
   refreshDownloadedAt: (remoteId) =>
     set((state) => {
-      const now = new Date();
+      const now = new Date().toISOString();
       const updateMods = (mods: LocalMod[]) =>
         mods.map((mod) =>
           mod.remoteId === remoteId ? { ...mod, downloadedAt: now } : mod,

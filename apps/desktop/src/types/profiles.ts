@@ -2,18 +2,19 @@ import type { LocalMod } from "@/types/mods";
 
 export type ProfileId = string & { readonly __brand: unique symbol };
 
+/** Every timestamp here is ISO 8601: the store persists as JSON. */
 export interface ModProfileEntry {
   remoteId: string;
   enabled: boolean;
-  lastModified: Date;
+  lastModified: string;
 }
 
 export interface ModProfile {
   id: ProfileId;
   name: string;
   description?: string;
-  createdAt: Date;
-  lastUsed?: Date;
+  createdAt: string;
+  lastUsed?: string;
   enabledMods: Record<string, ModProfileEntry>;
   isDefault: boolean;
   folderName: string | null;

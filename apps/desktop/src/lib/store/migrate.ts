@@ -87,10 +87,10 @@ export const MIGRATION_STEPS: readonly MigrationStep[] = [
       if (isPlainObject(state.profiles)) {
         return;
       }
-      const now = new Date();
+      const now = new Date().toISOString();
       const enabledMods: Record<
         string,
-        { remoteId: string; enabled: boolean; lastModified: Date }
+        { remoteId: string; enabled: boolean; lastModified: string }
       > = {};
       if (Array.isArray(state.localMods)) {
         for (const mod of state.localMods) {

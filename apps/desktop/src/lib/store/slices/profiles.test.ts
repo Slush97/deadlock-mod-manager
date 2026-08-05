@@ -58,7 +58,7 @@ const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
     status: ModStatus.Installed,
     installedVpks: ["pak01_dir.vpk"],
     installOrder: 3,
-    downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+    downloadedAt: "2026-01-01T00:00:00.000Z",
     installedFileTree: {
       files: [
         {
@@ -79,7 +79,7 @@ const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
 const makeProfile = (id: string, mods: LocalMod[]): ModProfile => ({
   id: profileId(id),
   name: id,
-  createdAt: new Date(0),
+  createdAt: new Date(0).toISOString(),
   enabledMods: {},
   isDefault: id === "default",
   folderName: id === "default" ? null : `folder_${id}`,
@@ -152,7 +152,7 @@ describe("applyImportInstalledModsToProfile", () => {
     expect(mod.status).toBe(ModStatus.Installed);
     expect(mod.installedVpks).toEqual(["pak04_dir.vpk"]);
     expect(mod.installOrder).toBe(3);
-    expect(mod.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(mod.downloadedAt).toBe("2026-01-01T00:00:00.000Z");
     expect(mod.selectedDownloads?.[0].name).toBe("a.zip");
     expect(mod.heroOverride).toBe("bebop");
     expect(usePersistedStore.getState().localMods[0]).toEqual(mod);
@@ -187,7 +187,7 @@ describe("deleteProfile", () => {
     expect(merged.status).toBe(ModStatus.Downloaded);
     expect(merged.installedVpks).toEqual([]);
     expect(merged.installOrder).toBeUndefined();
-    expect(merged.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(merged.downloadedAt).toBe("2026-01-01T00:00:00.000Z");
     expect(merged.installedFileTree?.files[0].name).toBe("a.vpk");
     expect(merged.detectedHero).toBe("abrams");
   });

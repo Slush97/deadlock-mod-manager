@@ -73,11 +73,15 @@ const makeDto = (remoteId: string, overrides: Partial<ModDto> = {}) =>
 const makeProfile = (id: string, mods: LocalMod[]): ModProfile => ({
   id: profileId(id),
   name: id,
-  createdAt: new Date(),
+  createdAt: new Date().toISOString(),
   enabledMods: Object.fromEntries(
     mods.map((mod) => [
       mod.remoteId,
-      { remoteId: mod.remoteId, enabled: true, lastModified: new Date() },
+      {
+        remoteId: mod.remoteId,
+        enabled: true,
+        lastModified: new Date().toISOString(),
+      },
     ]),
   ),
   isDefault: id === "default",
@@ -209,7 +213,7 @@ describe("refreshModMetadata", () => {
       installedVpks: ["pak01_dir.vpk"],
       installedFileTree: fileTree("a.vpk"),
       installOrder: 3,
-      downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+      downloadedAt: "2026-01-01T00:00:00.000Z",
       selectedDownloads: [
         { url: "https://example.test/a.zip", name: "a.zip", size: 1 },
       ],
@@ -239,7 +243,7 @@ describe("refreshModMetadata", () => {
     expect(mod.installedVpks).toEqual(["pak01_dir.vpk"]);
     expect(mod.installedFileTree?.files[0].name).toBe("a.vpk");
     expect(mod.installOrder).toBe(3);
-    expect(mod.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(mod.downloadedAt).toBe("2026-01-01T00:00:00.000Z");
     expect(mod.selectedDownloads?.[0].name).toBe("a.zip");
     expect(mod.activeVariantArchive).toBe("a.zip");
     expect(mod.heroOverride).toBe("bebop");
@@ -352,7 +356,7 @@ describe("setModDownloadsBatch", () => {
 });
 
 describe("downloadedAt", () => {
-  const stale = new Date("2020-01-01T00:00:00.000Z");
+  const stale = "2020-01-01T00:00:00.000Z";
 
   it("refreshes when the batch update writeback replays the install", () => {
     seed([
@@ -371,7 +375,9 @@ describe("downloadedAt", () => {
 
     const mod = usePersistedStore.getState().localMods[0];
     expect(mod.status).toBe(ModStatus.Installed);
-    expect(mod.downloadedAt?.getTime()).toBeGreaterThan(stale.getTime());
+    expect(Date.parse(mod.downloadedAt ?? "")).toBeGreaterThan(
+      Date.parse(stale),
+    );
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
   });
 
@@ -381,8 +387,22 @@ describe("downloadedAt", () => {
     usePersistedStore.getState().setModStatus("1", ModStatus.Downloaded);
 
     expect(
-      usePersistedStore.getState().localMods[0].downloadedAt,
-    ).toBeInstanceOf(Date);
+      Number.isNaN(
+        Date.parse(
+          usePersistedStore.getState().localMods[0].downloadedAt ?? "",
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("stamps a value that survives the JSON round-trip unchanged", () => {
+    seed([makeMod("1", { status: ModStatus.Extracting })]);
+
+    usePersistedStore.getState().setModStatus("1", ModStatus.Downloaded);
+
+    const mod = usePersistedStore.getState().localMods[0];
+    const rehydrated = JSON.parse(JSON.stringify(mod)) as LocalMod;
+    expect(rehydrated.downloadedAt).toBe(mod.downloadedAt);
   });
 
   it("does not move when an installed mod is disabled", () => {
@@ -422,7 +442,7 @@ describe("dual writes to the active profile", () => {
     usePersistedStore.getState().setModStatus("2", ModStatus.Installed);
 
     const local = usePersistedStore.getState().localMods[1];
-    expect(local.downloadedAt).toBeInstanceOf(Date);
+    expect(Number.isNaN(Date.parse(local.downloadedAt ?? ""))).toBe(false);
     expect(activeProfileMods()[1].downloadedAt).toEqual(local.downloadedAt);
   });
 
@@ -549,12 +569,12 @@ describe("getOrderedMods", () => {
       makeMod("new", {
         status: ModStatus.Installed,
         installedVpks: ["pak04_dir.vpk"],
-        downloadedAt: new Date("2026-02-01T00:00:00.000Z"),
+        downloadedAt: "2026-02-01T00:00:00.000Z",
       }),
       makeMod("old", {
         status: ModStatus.Installed,
         installedVpks: ["pak03_dir.vpk"],
-        downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+        downloadedAt: "2026-01-01T00:00:00.000Z",
       }),
       makeMod("downloaded", { status: ModStatus.Downloaded, installOrder: 0 }),
     ]);

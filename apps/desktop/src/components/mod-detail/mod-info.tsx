@@ -170,7 +170,7 @@ export const ModInfo = ({
               <TimelineItem
                 icon={<Download className='h-3.5 w-3.5' />}
                 label={t("modDetail.installedAt")}
-                date={localMod.downloadedAt}
+                date={new Date(localMod.downloadedAt)}
               />
             )}
           </div>

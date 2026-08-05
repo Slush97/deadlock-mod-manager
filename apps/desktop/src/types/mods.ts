@@ -30,7 +30,8 @@ export enum ModStatus {
 
 export interface LocalMod extends ModDto {
   status: ModStatus;
-  downloadedAt?: Date;
+  /** ISO 8601. Persisted state is JSON, so it never round-trips as a Date. */
+  downloadedAt?: string;
   downloads?: ModDownloadItem[];
   selectedDownloads?: ModDownloadItem[];
   activeVariantArchive?: string;

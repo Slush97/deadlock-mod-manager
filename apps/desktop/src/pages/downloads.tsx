@@ -17,24 +17,8 @@ import PageTitle from "@/components/shared/page-title";
 import { usePersistedStore } from "@/lib/store";
 import { ModStatus } from "@/types/mods";
 
-// Helper function to safely get a timestamp from downloadedAt which could be a Date, string, or undefined
-const getDownloadTimestamp = (
-  downloadedAt: Date | string | undefined,
-): number => {
-  if (!downloadedAt) {
-    return 0;
-  }
-
-  if (downloadedAt instanceof Date) {
-    return downloadedAt.getTime();
-  }
-
-  if (typeof downloadedAt === "string") {
-    return new Date(downloadedAt).getTime();
-  }
-
-  return 0;
-};
+const getDownloadTimestamp = (downloadedAt: string | undefined): number =>
+  downloadedAt ? Date.parse(downloadedAt) : 0;
 
 const isDownloadInProgress = (status: ModStatus) =>
   status === ModStatus.Downloading ||

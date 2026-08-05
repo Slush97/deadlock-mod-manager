@@ -50,7 +50,7 @@ const makeState = (localMods: LocalMod[], profileMods: LocalMod[]) => ({
     [profileId("default")]: {
       id: profileId("default"),
       name: "Default",
-      createdAt: new Date(0),
+      createdAt: new Date(0).toISOString(),
       enabledMods: {},
       isDefault: true,
       folderName: null,

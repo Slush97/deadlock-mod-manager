@@ -211,7 +211,14 @@ const UpdateModCard = ({ update, onSelectDownloads }: UpdateModCardProps) => {
           <div className='flex items-center gap-1.5 text-muted-foreground'>
             <Calendar className='h-3.5 w-3.5' />
             <span>{t("myMods.batchUpdate.installedAt")}:</span>
-            <DateDisplay date={localMod?.downloadedAt} inverse />
+            <DateDisplay
+              date={
+                localMod?.downloadedAt
+                  ? new Date(localMod.downloadedAt)
+                  : undefined
+              }
+              inverse
+            />
           </div>
           <div className='flex items-center gap-1.5 text-muted-foreground'>
             <RefreshCw className='h-3.5 w-3.5' />
