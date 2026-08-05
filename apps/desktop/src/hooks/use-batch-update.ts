@@ -230,6 +230,13 @@ export const useBatchUpdate = () => {
             succeeded: result.succeeded.length,
           })
           .warn("Some mods failed to update");
+        // Failed mods were parked at Extracting by the download events and the
+        // writeback above only restores successes; re-derive their status from
+        // manifest + disk so they neither spin forever nor drop out of update
+        // checks.
+        const { activeProfileId, syncProfileEnabledMods } =
+          usePersistedStore.getState();
+        await syncProfileEnabledMods(activeProfileId);
         toast.warning(
           t("myMods.batchUpdate.partialSuccess", {
             succeeded: result.succeeded.length,
