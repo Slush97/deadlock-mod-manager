@@ -28,6 +28,17 @@ mock.module("@tauri-apps/plugin-store", () => ({
   getStore: () => getStoreImpl(),
 }));
 
+type InvokeCall = { cmd: string; args?: Record<string, unknown> };
+const invoked: InvokeCall[] = [];
+let invokeImpl: (call: InvokeCall) => Promise<void> = async () => {};
+
+mock.module("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string, args?: Record<string, unknown>) => {
+    invoked.push({ cmd, args });
+    return invokeImpl({ cmd, args });
+  },
+}));
+
 mock.module("@/lib/logger", () => {
   const noop = () => undefined;
   const make = (): Record<string, unknown> => {
@@ -46,10 +57,13 @@ mock.module("@/lib/logger", () => {
 
 const storageModule = await import("./storage");
 const storage = storageModule.default;
+const { LATEST_VERSION } = await import("./migrate");
 
 describe("storage write gate", () => {
   beforeEach(() => {
     memory.clear();
+    invoked.length = 0;
+    invokeImpl = async () => {};
     storageModule.__resetForTests();
     // Reset the getStore mock to the in-memory backend.
     getStoreImpl = async () => memoryStore();
@@ -213,6 +227,48 @@ describe("storage write gate", () => {
 
   it("treats a missing key as a clean first run, not corruption", async () => {
     expect(await storage.getItem("local-config")).toBe(null);
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(true);
+  });
+
+  it("backs up the blob before an outdated version gets migrated", async () => {
+    const outdated = blobAt(LATEST_VERSION - 1);
+    memory.set("local-config", outdated);
+
+    expect(await storage.getItem("local-config")).toBe(outdated);
+    expect(invoked).toEqual([
+      { cmd: "backup_local_config", args: { content: outdated } },
+    ]);
+  });
+
+  it("prunes the backup when the blob is already at the current version", async () => {
+    memory.set("local-config", blobAt(LATEST_VERSION));
+
+    await storage.getItem("local-config");
+    expect(invoked).toEqual([
+      { cmd: "prune_local_config_backup", args: undefined },
+    ]);
+  });
+
+  it("does not back up a corrupt or missing blob", async () => {
+    memory.set("local-config", JSON.stringify({ state: {} }));
+    await storage.getItem("local-config");
+
+    storageModule.__resetForTests();
+    memory.clear();
+    await storage.getItem("local-config");
+
+    expect(invoked).toEqual([]);
+  });
+
+  it("hydrates normally when the backup command fails", async () => {
+    const outdated = blobAt(LATEST_VERSION - 1);
+    memory.set("local-config", outdated);
+    invokeImpl = async () => {
+      throw new Error("disk full");
+    };
+
+    expect(await storage.getItem("local-config")).toBe(outdated);
     const status = await storageModule.storageReady();
     expect(status.ok).toBe(true);
   });

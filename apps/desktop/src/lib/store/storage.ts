@@ -1,8 +1,10 @@
+import { invoke } from "@tauri-apps/api/core";
 import { getStore, type Store } from "@tauri-apps/plugin-store";
 import type { StateStorage } from "zustand/middleware";
 import logger from "@/lib/logger";
 import { STORE_NAME } from "../constants";
 import { isPlainObject } from "./merge";
+import { LATEST_VERSION } from "./migrate";
 
 const RETRY_DELAYS_MS: readonly number[] = [50, 150, 400];
 
@@ -107,6 +109,25 @@ const inspectBlob = (raw: string): BlobInspection => {
   return { ok: true, version: parsed.version };
 };
 
+// Migrations rewrite the blob in place, so keep the last pre-migration copy
+// around until we boot cleanly at the current version. Only the `local-config`
+// string is sent — Rust writes `auth_token` into state.json outside zustand's
+// flow, so copying that file could capture a torn save and would duplicate the
+// secret. Fire-and-forget: a failed backup must never block hydration.
+const syncPreMigrationBackup = (blob: string, version: number): void => {
+  const request =
+    version < LATEST_VERSION
+      ? invoke("backup_local_config", { content: blob })
+      : invoke("prune_local_config_backup");
+
+  request.catch((error: unknown) => {
+    logger
+      .withError(error)
+      .withMetadata({ version, latestVersion: LATEST_VERSION })
+      .warn("Persist local-config backup maintenance failed");
+  });
+};
+
 const storage: StateStorage = {
   getItem: async (key: string): Promise<string | null> => {
     let value: string | null;
@@ -145,6 +166,7 @@ const storage: StateStorage = {
           );
         return null;
       }
+      syncPreMigrationBackup(value, blob.version);
     }
 
     markStorageReady();

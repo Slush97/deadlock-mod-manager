@@ -164,6 +164,8 @@ pub fn run() {
       commands::auth::store_auth_token,
       commands::auth::get_auth_token,
       commands::auth::clear_auth_token,
+      commands::local_config::backup_local_config,
+      commands::local_config::prune_local_config_backup,
       commands::backups::create_addons_backup,
       commands::backups::list_addons_backups,
       commands::backups::restore_addons_backup,
