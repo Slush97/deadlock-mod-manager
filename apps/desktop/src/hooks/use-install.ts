@@ -16,7 +16,7 @@ export type InstallFunction = (
 ) => Promise<InstallableMod | null>;
 
 const useInstall = () => {
-  const { getActiveProfile } = usePersistedStore();
+  const { getActiveProfile, getEnabledModsCount } = usePersistedStore();
 
   const install: InstallFunction = useCallback(
     async (mod, options) => {
@@ -35,6 +35,9 @@ const useInstall = () => {
             id: mod.remoteId,
             name: mod.name,
             is_map: mod.isMap,
+            // The backend appends the files at the end of the pak sequence, so
+            // the order it records has to be the next free index.
+            install_order: getEnabledModsCount(),
           },
           profileFolder,
         })) as InstallableMod;
@@ -58,7 +61,7 @@ const useInstall = () => {
         return null;
       }
     },
-    [getActiveProfile],
+    [getActiveProfile, getEnabledModsCount],
   );
 
   return { install };

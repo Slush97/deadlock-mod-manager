@@ -55,11 +55,16 @@ export interface FontInfo {
   fontName: string;
 }
 
+// Mirrors the Rust `Mod` struct, which serializes its fields verbatim.
+// `file_tree` and `install_order` are skipped when `None`.
 export type InstallableMod = {
   id: string;
   name: string;
+  is_map: boolean;
   installed_vpks: string[];
   file_tree?: ModFileTree;
+  install_order?: number;
+  original_vpk_names: string[];
 };
 
 export interface ModFile {

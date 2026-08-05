@@ -64,6 +64,9 @@ export type UseInstallWithCollectionReturn = {
 
 const useInstallWithCollection = (): UseInstallWithCollectionReturn => {
   const getActiveProfile = usePersistedStore((state) => state.getActiveProfile);
+  const getEnabledModsCount = usePersistedStore(
+    (state) => state.getEnabledModsCount,
+  );
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [currentFileTree, setCurrentFileTree] = useState<ModFileTree | null>(
     null,
@@ -128,6 +131,9 @@ const useInstallWithCollection = (): UseInstallWithCollectionReturn => {
           name: modData.name,
           is_map: modData.isMap,
           file_tree: modData.file_tree,
+          // The backend appends the files at the end of the pak sequence, so
+          // the order it records has to be the next free index.
+          install_order: getEnabledModsCount(),
         },
         profileFolder,
       })) as InstallableMod;
