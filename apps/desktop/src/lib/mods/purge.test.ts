@@ -189,6 +189,24 @@ describe("purgeMods", () => {
     expect(retained.map((mod) => mod.remoteId)).toEqual(["2", "3"]);
   });
 
+  it("deletes the files of a mod stuck in the error state", async () => {
+    const purged: string[] = [];
+    const retained = await purgeMods(
+      [makeMod("9", { status: ModStatus.Error })],
+      "p1",
+      (mod) => purged.push(mod.remoteId),
+    );
+
+    expect(invokeCalls).toEqual([
+      {
+        name: "purge_mod",
+        args: { modId: "9", vpks: ["pak01_dir.vpk"], profileFolder: "p1" },
+      },
+    ]);
+    expect(purged).toEqual(["9"]);
+    expect(retained).toEqual([]);
+  });
+
   it("purges every mod even when the first one throws", async () => {
     invokeImpl = async (_name, args) => {
       if (args.modId === "1") {

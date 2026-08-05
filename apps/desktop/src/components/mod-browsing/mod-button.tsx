@@ -34,6 +34,7 @@ import { useModDownloads } from "@/hooks/use-mod-downloads";
 import useUninstall from "@/hooks/use-uninstall";
 import logger from "@/lib/logger";
 import { resolveLocalModHero } from "@/lib/mods/hero-resolution";
+import { purgeMods } from "@/lib/mods/purge";
 import { usePersistedStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { type LocalMod, ModStatus } from "@/types/mods";
@@ -133,6 +134,7 @@ const ModButton = ({ remoteMod, variant = "default" }: ModButtonProps) => {
     remoteMod?.remoteId ? state.modProgress[remoteMod.remoteId] : undefined,
   );
   const removeMod = usePersistedStore((state) => state.removeMod);
+  const getActiveProfile = usePersistedStore((state) => state.getActiveProfile);
   const [ref, hovering] = useHover();
   const [isActionInProgress, setIsActionInProgress] = useState(false);
   const [heroConflict, setHeroConflict] = useState<{
@@ -161,6 +163,24 @@ const ModButton = ({ remoteMod, variant = "default" }: ModButtonProps) => {
       resolver?.(resolution);
     },
     [],
+  );
+
+  // An errored mod still has whatever files its failed install left on disk;
+  // dropping only the store entry made them unreachable orphans.
+  const removeErroredMod = useCallback(
+    async (mod: LocalMod) => {
+      const profileFolder = getActiveProfile()?.folderName ?? null;
+      const retained = await purgeMods([mod], profileFolder, (purged) =>
+        removeMod(purged.remoteId),
+      );
+
+      if (retained.length > 0) {
+        toast.error(t("mods.deleteError"), {
+          description: t("mods.deleteErrorVpkInUse"),
+        });
+      }
+    },
+    [getActiveProfile, removeMod, t],
   );
 
   const action = useCallback(async () => {
@@ -218,7 +238,7 @@ const ModButton = ({ remoteMod, variant = "default" }: ModButtonProps) => {
           retryDownload();
           break;
         case ModStatus.Error:
-          removeMod(localMod.remoteId);
+          await removeErroredMod(localMod);
           break;
         default:
           break;
@@ -236,7 +256,7 @@ const ModButton = ({ remoteMod, variant = "default" }: ModButtonProps) => {
     download,
     retryDownload,
     uninstall,
-    removeMod,
+    removeErroredMod,
     askHeroConflict,
     performInstall,
     t,
