@@ -172,6 +172,62 @@ impl ProfileVpkManifest {
   pub fn remove_mod(&mut self, mod_id: &str) {
     self.mods.remove(mod_id);
   }
+
+  /// Forget a single VPK file that has been deleted from disk. The name is
+  /// dropped from whichever list holds it together with the original name it
+  /// pairs with index-wise, and an entry left describing no files at all goes.
+  /// Returns whether anything changed.
+  pub fn remove_vpk(&mut self, vpk_name: &str) -> bool {
+    let mut emptied: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    for (mod_id, entry) in &mut self.mods {
+      let position = entry
+        .current_vpks
+        .iter()
+        .position(|name| name == vpk_name)
+        .map(|index| (index, true))
+        .or_else(|| {
+          entry
+            .disabled_vpks
+            .iter()
+            .position(|name| name == vpk_name)
+            .map(|index| (index, false))
+        });
+
+      let Some((index, in_current)) = position else {
+        continue;
+      };
+
+      let paired = if in_current {
+        entry.original_vpk_names.len() == entry.current_vpks.len()
+      } else {
+        entry.original_vpk_names.len() == entry.disabled_vpks.len()
+      };
+      if paired {
+        entry.original_vpk_names.remove(index);
+      }
+
+      if in_current {
+        entry.current_vpks.remove(index);
+        entry.enabled = !entry.current_vpks.is_empty();
+      } else {
+        entry.disabled_vpks.remove(index);
+      }
+
+      changed = true;
+
+      if entry.current_vpks.is_empty() && entry.disabled_vpks.is_empty() {
+        emptied.push(mod_id.clone());
+      }
+    }
+
+    for mod_id in emptied {
+      self.mods.remove(&mod_id);
+    }
+
+    changed
+  }
 }
 
 #[cfg(test)]
@@ -297,6 +353,51 @@ mod tests {
     assert!(entry.original_vpk_names.is_empty());
     assert_eq!(entry.current_vpks, vec!["pak01_dir.vpk".to_string()]);
     assert_eq!(entry.order, Some(3));
+  }
+
+  #[test]
+  fn remove_vpk_drops_the_file_and_its_paired_original_name() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string(), "pak02_dir.vpk".to_string()],
+      vec!["a.vpk".to_string(), "b.vpk".to_string()],
+      Some(0),
+    );
+
+    assert!(manifest.remove_vpk("pak01_dir.vpk"));
+
+    let entry = manifest.mods.get("123").unwrap();
+    assert!(entry.enabled);
+    assert_eq!(entry.current_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert_eq!(entry.original_vpk_names, vec!["b.vpk".to_string()]);
+  }
+
+  #[test]
+  fn remove_vpk_drops_the_entry_once_it_describes_nothing() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_disabled(
+      "123",
+      vec!["123_a.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+    );
+
+    assert!(manifest.remove_vpk("123_a.vpk"));
+    assert!(manifest.mods.is_empty());
+  }
+
+  #[test]
+  fn remove_vpk_reports_no_change_for_an_unmanaged_file() {
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+      Some(0),
+    );
+
+    assert!(!manifest.remove_vpk("pak09_dir.vpk"));
+    assert_eq!(manifest.mods.len(), 1);
   }
 
   #[test]

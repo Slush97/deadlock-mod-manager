@@ -273,6 +273,17 @@ pub async fn delete_profile_vpk(
   let vpk_path = resolve_profile_vpk_path(profile_folder, &vpk_name)?;
   std::fs::remove_file(&vpk_path)?;
   log::info!("Deleted VPK file: {vpk_path:?}");
+
+  // The manifest is the load-order authority, so it may not go on claiming a
+  // file this command just deleted.
+  if let Some(addons_path) = vpk_path.parent() {
+    let mut manifest = ProfileVpkManifest::load(addons_path)?;
+    if manifest.remove_vpk(&vpk_name) {
+      manifest.save(addons_path)?;
+      log::info!("Dropped {vpk_name} from the profile VPK manifest");
+    }
+  }
+
   Ok(())
 }
 
