@@ -598,6 +598,7 @@
     "confirmClearAllMods": "Are you sure you want to clear all mods? This action cannot be undone.",
     "confirmClearAllModsAction": "Clear All Mods",
     "allModsCleared": "All mods have been cleared",
+    "clearAllModsPartial": "Cleared {{removed}} of {{total}} mods. The rest are still installed — close Deadlock and try again.",
     "failedToClearMods": "Failed to clear mods",
     "addonsBackup": "Mods Backup",
     "addonsBackupDescription": "Create and restore backups of your installed mods.",

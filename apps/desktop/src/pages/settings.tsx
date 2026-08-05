@@ -83,6 +83,7 @@ import { getCustomSettings } from "@/lib/api-client";
 import { AUTOEXEC_LAUNCH_OPTION_ID } from "@/lib/autoexec/constants";
 import { SortType } from "@/lib/constants";
 import logger from "@/lib/logger";
+import { purgeMods } from "@/lib/mods/purge";
 import { STALE_TIME_LOCAL } from "@/lib/query-constants";
 import { usePersistedStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -415,7 +416,12 @@ const CustomSettingsData = ({
 
 const CustomSettings = ({ value }: { value?: string }) => {
   const { t } = useTranslation();
-  const { clearMods, localMods: mods, getActiveProfile } = usePersistedStore();
+  const {
+    clearMods,
+    removeMod,
+    localMods: mods,
+    getActiveProfile,
+  } = usePersistedStore();
 
   const clearModsState = async () => {
     if (
@@ -501,25 +507,26 @@ const CustomSettings = ({ value }: { value?: string }) => {
     ) {
       return;
     }
-    try {
-      const activeProfile = getActiveProfile();
-      const profileFolder = activeProfile?.folderName ?? null;
 
-      await Promise.all(
-        mods.map((mod) =>
-          invoke("purge_mod", {
-            modId: mod.remoteId,
-            vpks: mod.installedVpks ?? [],
-            profileFolder,
-          }),
-        ),
+    const activeProfile = getActiveProfile();
+    const profileFolder = activeProfile?.folderName ?? null;
+    const targets = [...mods];
+
+    const retained = await purgeMods(targets, profileFolder, (mod) =>
+      removeMod(mod.remoteId),
+    );
+
+    if (retained.length > 0) {
+      toast.error(
+        t("settings.clearAllModsPartial", {
+          removed: targets.length - retained.length,
+          total: targets.length,
+        }),
       );
-      clearMods();
-      toast.success(t("settings.allModsCleared"));
-    } catch (error) {
-      logger.errorOnly(error);
-      toast.error(t("settings.failedToClearMods"));
+      return;
     }
+
+    toast.success(t("settings.allModsCleared"));
   };
 
   return (
