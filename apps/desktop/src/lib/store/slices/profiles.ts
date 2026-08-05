@@ -865,7 +865,9 @@ export const createProfilesSlice: StateCreator<
               ...mod,
               status: ModStatus.Downloaded,
               installedVpks: [],
-              installOrder: manifestEntry.order ?? mod.installOrder,
+              // Nothing of this mod is loaded, so it holds no position in the
+              // load order (D-1). The manifest entry keeps the order it had.
+              installOrder: undefined,
             });
           }
 
@@ -937,14 +939,14 @@ export const createProfilesSlice: StateCreator<
           });
         } else {
           // Mod has VPKs but they're disabled (prefixed)
-          if (mod.status === ModStatus.Installed) {
-            updatedLocalMods.push({
-              ...mod,
-              status: ModStatus.Downloaded,
-            });
-          } else {
-            updatedLocalMods.push(mod);
-          }
+          updatedLocalMods.push({
+            ...mod,
+            status:
+              mod.status === ModStatus.Installed
+                ? ModStatus.Downloaded
+                : mod.status,
+            installOrder: undefined,
+          });
 
           seedEntries.push({
             modId: mod.remoteId,
@@ -1046,7 +1048,9 @@ export const createProfilesSlice: StateCreator<
           ...modDetails,
           status: isEnabled ? ModStatus.Installed : ModStatus.Downloaded,
           installedVpks: isEnabled ? currentVpks : [],
-          installOrder: entry.order ?? restoredMods.length,
+          installOrder: isEnabled
+            ? (entry.order ?? restoredMods.length)
+            : undefined,
           downloadedAt: new Date(),
         };
 
