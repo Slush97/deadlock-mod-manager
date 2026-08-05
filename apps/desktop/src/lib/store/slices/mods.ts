@@ -120,7 +120,7 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
   setDefaultSort: (sortType: SortType) => set({ defaultSort: sortType }),
   addLocalMod: (mod, additional) =>
     set((state) => {
-      if (state.localMods.some((m) => m.id === mod.id)) {
+      if (state.localMods.some((m) => m.remoteId === mod.remoteId)) {
         return state;
       }
 

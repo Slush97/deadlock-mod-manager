@@ -270,6 +270,34 @@ describe("removeMod", () => {
   });
 });
 
+describe("addLocalMod", () => {
+  it("dedupes on remoteId, not on the local id", () => {
+    seed([makeMod("1", { id: "mod_1" })]);
+
+    usePersistedStore.getState().addLocalMod({
+      id: "different_local_id",
+      remoteId: "1",
+      name: "Mod 1",
+    } as never);
+
+    expect(usePersistedStore.getState().localMods).toHaveLength(1);
+    expect(activeProfileMods()).toHaveLength(1);
+  });
+
+  it("still adds a mod with an unknown remoteId", () => {
+    seed([makeMod("1")]);
+
+    usePersistedStore
+      .getState()
+      .addLocalMod({ id: "mod_2", remoteId: "2", name: "Mod 2" } as never);
+
+    expect(
+      usePersistedStore.getState().localMods.map((m) => m.remoteId),
+    ).toEqual(["1", "2"]);
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+});
+
 describe("clearMods", () => {
   it("clears mods, enabledMods and favorites across every profile", () => {
     seed([makeMod("1"), makeMod("2")], { other: [makeMod("3")] });
