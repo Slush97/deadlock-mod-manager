@@ -32,6 +32,7 @@ export const useBatchUpdate = () => {
     getActiveProfile,
     setInstalledVpks,
     setModStatus,
+    refreshDownloadedAt,
     setSelectedDownloads: setStoreSelectedDownloads,
     localMods,
     backupEnabled,
@@ -198,6 +199,7 @@ export const useBatchUpdate = () => {
             updatableMod.selectedDownloads,
           );
           setModStatus(installedModInfo.modId, ModStatus.Installed);
+          refreshDownloadedAt(installedModInfo.modId);
         }
       }
 

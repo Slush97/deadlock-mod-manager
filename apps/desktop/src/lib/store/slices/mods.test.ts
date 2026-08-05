@@ -178,6 +178,51 @@ describe("setInstalledFileTree", () => {
   });
 });
 
+describe("downloadedAt", () => {
+  const stale = new Date("2020-01-01T00:00:00.000Z");
+
+  it("refreshes when the batch update writeback replays the install", () => {
+    seed([
+      makeMod("1", {
+        status: ModStatus.Extracting,
+        downloadedAt: stale,
+        installedVpks: ["pak01_dir.vpk"],
+      }),
+    ]);
+
+    const store = usePersistedStore.getState();
+    store.setInstalledVpks("1", ["pak02_dir.vpk"], fileTree("fresh.vpk"));
+    store.setSelectedDownloads("1", []);
+    store.setModStatus("1", ModStatus.Installed);
+    store.refreshDownloadedAt("1");
+
+    const mod = usePersistedStore.getState().localMods[0];
+    expect(mod.status).toBe(ModStatus.Installed);
+    expect(mod.downloadedAt?.getTime()).toBeGreaterThan(stale.getTime());
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("stamps when a download finishes", () => {
+    seed([makeMod("1", { status: ModStatus.Extracting })]);
+
+    usePersistedStore.getState().setModStatus("1", ModStatus.Downloaded);
+
+    expect(
+      usePersistedStore.getState().localMods[0].downloadedAt,
+    ).toBeInstanceOf(Date);
+  });
+
+  it("does not move when an installed mod is disabled", () => {
+    seed([makeMod("1", { status: ModStatus.Installed, downloadedAt: stale })]);
+
+    usePersistedStore.getState().setModStatus("1", ModStatus.Downloaded);
+
+    expect(usePersistedStore.getState().localMods[0].downloadedAt).toEqual(
+      stale,
+    );
+  });
+});
+
 describe("dual writes to the active profile", () => {
   beforeEach(() => {
     seed(

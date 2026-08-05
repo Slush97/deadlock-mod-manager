@@ -49,6 +49,7 @@ export type ModsState = {
   ) => void;
   removeMod: (remoteId: string) => void;
   setModStatus: (remoteId: string, status: ModStatus) => void;
+  refreshDownloadedAt: (remoteId: string) => void;
   setModProgress: (remoteId: string, progress: Progress) => void;
   clearMods: () => void;
   setInstalledVpks: (
@@ -277,6 +278,11 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
     }
 
     const now = new Date();
+    // `downloadedAt` is the update-check baseline, so it may only move when new
+    // files land. Uninstall, disable-all and the launch-time map disable all
+    // walk Installed -> Downloaded without touching the archive, which is why
+    // that direction must not stamp; flows that really do replace the files
+    // call refreshDownloadedAt.
     const updateMods = (mods: LocalMod[]) =>
       mods.map((candidate) => {
         if (candidate.remoteId !== remoteId) return candidate;
@@ -294,6 +300,17 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
 
     set((state) => applyToModsAndActiveProfile(state, updateMods));
   },
+
+  refreshDownloadedAt: (remoteId) =>
+    set((state) => {
+      const now = new Date();
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId ? { ...mod, downloadedAt: now } : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   // The mod's archive directory is global on disk, so deleting it is global
   // too: leaving the entry in other profiles only produces mods that claim to
