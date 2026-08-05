@@ -160,28 +160,21 @@ class DownloadManager {
             })
             .info("File tree received for mod");
 
-          // Store file tree in mod metadata
           const store = usePersistedStore.getState();
-          const localMod = store.localMods.find(
-            (m) => m.remoteId === event.payload.modId,
+          store.setInstalledFileTree(
+            event.payload.modId,
+            event.payload.fileTree,
           );
-          if (localMod) {
-            store.setInstalledVpks(
-              event.payload.modId,
-              localMod.installedVpks || [],
-              event.payload.fileTree,
-            );
 
-            const archiveNames = new Set<string>();
-            for (const f of event.payload.fileTree.files) {
-              if (f.archive_name) archiveNames.add(f.archive_name);
-            }
-            if (archiveNames.size > 0) {
-              store.setActiveVariantArchive(
-                event.payload.modId,
-                [...archiveNames].join(","),
-              );
-            }
+          const archiveNames = new Set<string>();
+          for (const f of event.payload.fileTree.files) {
+            if (f.archive_name) archiveNames.add(f.archive_name);
+          }
+          if (archiveNames.size > 0) {
+            store.setActiveVariantArchive(
+              event.payload.modId,
+              [...archiveNames].join(","),
+            );
           }
         }
       },

@@ -151,6 +151,33 @@ describe("setInstalledVpks", () => {
   });
 });
 
+describe("setInstalledFileTree", () => {
+  beforeEach(() => {
+    seed([
+      makeMod("1", {
+        status: ModStatus.Downloading,
+        installedVpks: ["pak01_dir.vpk"],
+        installedFileTree: fileTree("existing.vpk"),
+      }),
+    ]);
+  });
+
+  it("replaces only the file tree", () => {
+    usePersistedStore.getState().setInstalledFileTree("1", fileTree("new.vpk"));
+
+    const mod = usePersistedStore.getState().localMods[0];
+    expect(mod.installedFileTree?.files[0].name).toBe("new.vpk");
+    expect(mod.installedVpks).toEqual(["pak01_dir.vpk"]);
+    expect(mod.status).toBe(ModStatus.Downloading);
+  });
+
+  it("mirrors into the active profile", () => {
+    usePersistedStore.getState().setInstalledFileTree("1", fileTree("new.vpk"));
+
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+});
+
 describe("dual writes to the active profile", () => {
   beforeEach(() => {
     seed(

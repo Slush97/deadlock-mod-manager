@@ -56,6 +56,7 @@ export type ModsState = {
     vpks: string[],
     fileTree?: ModFileTree,
   ) => void;
+  setInstalledFileTree: (remoteId: string, fileTree: ModFileTree) => void;
   setSelectedDownloads: (
     remoteId: string,
     downloads: ModDownloadItem[],
@@ -369,6 +370,18 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
                 installedVpks: vpks,
                 installedFileTree: fileTree ?? mod.installedFileTree,
               }
+            : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
+
+  setInstalledFileTree: (remoteId: string, fileTree: ModFileTree) =>
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId
+            ? { ...mod, installedFileTree: fileTree }
             : mod,
         );
 
