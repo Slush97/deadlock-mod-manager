@@ -9,6 +9,71 @@ export type MigrationStep = {
   apply: (state: MutableState) => void;
 };
 
+const downloadedAtMs = (mod: MutableState): number => {
+  const value = mod.downloadedAt;
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+};
+
+const isBetterDuplicate = (
+  candidate: MutableState,
+  current: MutableState,
+): boolean => {
+  const candidateInstalled = candidate.status === "installed";
+  const currentInstalled = current.status === "installed";
+  if (candidateInstalled !== currentInstalled) {
+    return candidateInstalled;
+  }
+  return downloadedAtMs(candidate) > downloadedAtMs(current);
+};
+
+// Duplicate remoteIds break the drag-and-drop keys and the reorder mapping.
+// The winner keeps the loser's slot so the surviving order is unchanged.
+const dedupeModsByRemoteId = (mods: unknown[]): unknown[] => {
+  const slotByRemoteId = new Map<string, number>();
+  const deduped: unknown[] = [];
+
+  for (const mod of mods) {
+    if (!isPlainObject(mod) || typeof mod.remoteId !== "string") {
+      deduped.push(mod);
+      continue;
+    }
+
+    const slot = slotByRemoteId.get(mod.remoteId);
+    if (slot === undefined) {
+      slotByRemoteId.set(mod.remoteId, deduped.length);
+      deduped.push(mod);
+      continue;
+    }
+
+    const current = deduped[slot];
+    if (isPlainObject(current) && isBetterDuplicate(mod, current)) {
+      deduped[slot] = mod;
+    }
+  }
+
+  return deduped;
+};
+
+const collectRemoteIds = (mods: unknown[], into: Set<string>): void => {
+  for (const mod of mods) {
+    if (isPlainObject(mod) && typeof mod.remoteId === "string") {
+      into.add(mod.remoteId);
+    }
+  }
+};
+
+const plainProfiles = (state: MutableState): MutableState[] =>
+  isPlainObject(state.profiles)
+    ? Object.values(state.profiles).filter(isPlainObject)
+    : [];
+
 // Each step represents one version bump. Steps must be idempotent: re-running a
 // step against state that already satisfies its post-condition must be a no-op
 // (use ??= or shape guards rather than unconditional assignment) so that
@@ -372,6 +437,55 @@ export const MIGRATION_STEPS: readonly MigrationStep[] = [
     apply: (state) => {
       state.useCustomSteamPath ??= false;
       state.steamPath ??= "";
+    },
+  },
+  {
+    to: 25,
+    label: "dedupe-mods-and-purge-dangling-enabled-mods",
+    apply: (state) => {
+      const profiles = plainProfiles(state);
+
+      if (Array.isArray(state.localMods)) {
+        state.localMods = dedupeModsByRemoteId(state.localMods);
+      }
+      for (const profile of profiles) {
+        if (Array.isArray(profile.mods)) {
+          profile.mods = dedupeModsByRemoteId(profile.mods);
+        }
+      }
+
+      // localMods and the active profile's mods are two copies of one list.
+      // Writers that only touched localMods left the profile holding stale
+      // entries, and loadModsFromProfile re-imports them on the next switch.
+      // Skipped when the library is empty so this can never be the thing that
+      // empties a profile.
+      const localMods = Array.isArray(state.localMods) ? state.localMods : [];
+      const activeProfile =
+        typeof state.activeProfileId === "string" &&
+        isPlainObject(state.profiles)
+          ? state.profiles[state.activeProfileId]
+          : undefined;
+      if (isPlainObject(activeProfile) && localMods.length > 0) {
+        activeProfile.mods = [...localMods];
+      }
+
+      const knownRemoteIds = new Set<string>();
+      collectRemoteIds(localMods, knownRemoteIds);
+      for (const profile of profiles) {
+        if (Array.isArray(profile.mods)) {
+          collectRemoteIds(profile.mods, knownRemoteIds);
+        }
+      }
+
+      for (const profile of profiles) {
+        const enabledMods = profile.enabledMods;
+        if (!isPlainObject(enabledMods)) continue;
+        for (const remoteId of Object.keys(enabledMods)) {
+          if (!knownRemoteIds.has(remoteId)) {
+            delete enabledMods[remoteId];
+          }
+        }
+      }
     },
   },
 ];

@@ -149,7 +149,7 @@ describe("safeMigrate", () => {
   it("LATEST_VERSION matches the highest step target", () => {
     const max = Math.max(...MIGRATION_STEPS.map((s) => s.to));
     expect(LATEST_VERSION).toBe(max);
-    expect(LATEST_VERSION).toBe(24);
+    expect(LATEST_VERSION).toBe(25);
   });
 
   describe("specific step idempotency", () => {
@@ -226,6 +226,166 @@ describe("safeMigrate", () => {
       expect(result.telemetrySettings).toEqual({
         analyticsEnabled: false,
         hasSeenTelemetryPrompt: false,
+      });
+    });
+
+    it("v25: dedupes localMods by remoteId, keeping installed over downloaded", () => {
+      const state: Record<string, unknown> = {
+        localMods: [
+          { remoteId: "1", status: "downloaded", downloadedAt: "2026-01-01" },
+          { remoteId: "2", status: "downloaded" },
+          { remoteId: "1", status: "installed", downloadedAt: "2025-01-01" },
+        ],
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      const localMods = result.localMods as Record<string, unknown>[];
+      expect(localMods).toHaveLength(2);
+      expect(localMods[0]).toMatchObject({
+        remoteId: "1",
+        status: "installed",
+      });
+      expect(localMods[1]).toMatchObject({ remoteId: "2" });
+    });
+
+    it("v25: breaks a dedupe tie on the most recent downloadedAt", () => {
+      const state: Record<string, unknown> = {
+        localMods: [
+          { remoteId: "1", status: "downloaded", downloadedAt: "2025-01-01" },
+          { remoteId: "1", status: "downloaded", downloadedAt: "2026-06-01" },
+        ],
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      const localMods = result.localMods as Record<string, unknown>[];
+      expect(localMods).toHaveLength(1);
+      expect(localMods[0].downloadedAt).toBe("2026-06-01");
+    });
+
+    it("v25: dedupes duplicates mirrored into a non-active profile", () => {
+      const state: Record<string, unknown> = {
+        activeProfileId: "default",
+        localMods: [{ remoteId: "1", status: "installed" }],
+        profiles: {
+          default: {
+            mods: [{ remoteId: "1", status: "installed" }],
+            enabledMods: {},
+          },
+          other: {
+            mods: [
+              { remoteId: "1", status: "downloaded" },
+              { remoteId: "1", status: "installed" },
+              { remoteId: "9", status: "downloaded" },
+            ],
+            enabledMods: {},
+          },
+        },
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      const profiles = result.profiles as Record<
+        string,
+        { mods: Record<string, unknown>[] }
+      >;
+      expect(profiles.other.mods).toHaveLength(2);
+      expect(profiles.other.mods[0]).toMatchObject({ status: "installed" });
+    });
+
+    it("v25: mirrors localMods into the active profile and drops dangling enabledMods", () => {
+      const state: Record<string, unknown> = {
+        activeProfileId: "default",
+        localMods: [{ remoteId: "1", status: "installed" }],
+        profiles: {
+          default: {
+            mods: [
+              { remoteId: "1", status: "installed" },
+              { remoteId: "ghost", status: "installed" },
+            ],
+            enabledMods: {
+              "1": { remoteId: "1", enabled: true },
+              ghost: { remoteId: "ghost", enabled: true },
+            },
+          },
+          other: {
+            mods: [{ remoteId: "7", status: "downloaded" }],
+            enabledMods: {
+              "7": { remoteId: "7", enabled: true },
+              ghost: { remoteId: "ghost", enabled: true },
+            },
+          },
+        },
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      const profiles = result.profiles as Record<
+        string,
+        {
+          mods: Record<string, unknown>[];
+          enabledMods: Record<string, unknown>;
+        }
+      >;
+      expect(profiles.default.mods).toEqual([
+        { remoteId: "1", status: "installed" },
+      ]);
+      expect(Object.keys(profiles.default.enabledMods)).toEqual(["1"]);
+      expect(Object.keys(profiles.other.enabledMods)).toEqual(["7"]);
+    });
+
+    it("v25: leaves the active profile alone when localMods is empty", () => {
+      const state: Record<string, unknown> = {
+        activeProfileId: "default",
+        localMods: [],
+        profiles: {
+          default: {
+            mods: [{ remoteId: "1", status: "installed" }],
+            enabledMods: { "1": { remoteId: "1", enabled: true } },
+          },
+        },
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      const profiles = result.profiles as Record<
+        string,
+        {
+          mods: Record<string, unknown>[];
+          enabledMods: Record<string, unknown>;
+        }
+      >;
+      expect(profiles.default.mods).toHaveLength(1);
+      expect(Object.keys(profiles.default.enabledMods)).toEqual(["1"]);
+    });
+
+    it("v25: is idempotent", () => {
+      const drifted = {
+        activeProfileId: "default",
+        localMods: [
+          { remoteId: "1", status: "downloaded", downloadedAt: "2026-01-01" },
+          { remoteId: "1", status: "installed", downloadedAt: "2025-01-01" },
+        ],
+        profiles: {
+          default: {
+            mods: [{ remoteId: "ghost", status: "installed" }],
+            enabledMods: { ghost: { remoteId: "ghost", enabled: true } },
+          },
+        },
+      };
+
+      const once = safeMigrate(drifted, 24) as Record<string, unknown>;
+      const twice = safeMigrate(structuredClone(once), 24) as Record<
+        string,
+        unknown
+      >;
+      expect(twice).toEqual(once);
+    });
+
+    it("v25: leaves favorites and NSFW overrides untouched", () => {
+      const state: Record<string, unknown> = {
+        activeProfileId: "default",
+        localMods: [{ remoteId: "1", status: "installed" }],
+        favorites: ["1", "not-downloaded"],
+        perItemNSFWOverrides: { "1": true, "not-downloaded": true },
+        profiles: { default: { mods: [], enabledMods: {} } },
+      };
+      const result = safeMigrate(state, 24) as Record<string, unknown>;
+      expect(result.favorites).toEqual(["1", "not-downloaded"]);
+      expect(result.perItemNSFWOverrides).toEqual({
+        "1": true,
+        "not-downloaded": true,
       });
     });
 
