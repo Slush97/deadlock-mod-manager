@@ -314,6 +314,7 @@
     "disableSuccess": "Mod disabled successfully",
     "deleteError": "Failed to delete mod",
     "deleteErrorVpkInUse": "Some mod files are currently in use by the game. Please close Deadlock and try again.",
+    "deleteWarningFontCleanup": "The mod is gone, but its fonts could not be cleaned up from the game folder.",
     "disableError": "Failed to disable mod",
     "deleteMod": "Delete Mod",
     "vpkScanAlert": {

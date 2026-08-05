@@ -30,6 +30,18 @@ pub struct ReorderRecoveryReport {
   pub manifest_updated: bool,
 }
 
+/// What a purge managed to do. A purge never fails because a file was already
+/// gone; the frontend decides what to drop from the store by reading this.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeReport {
+  pub removed_vpks: Vec<String>,
+  pub missing_vpks: Vec<String>,
+  pub failed_vpks: Vec<String>,
+  pub manifest_cleaned: bool,
+  pub font_cleanup_failed: bool,
+}
+
 /// A downloaded update whose VPK files are staged in the addons dir and ready
 /// to replace the mod's live install.
 pub struct StagedUpdate<'a> {
@@ -750,7 +762,7 @@ impl ModManager {
     mod_id: String,
     vpks: Vec<String>,
     profile_folder: Option<String>,
-  ) -> Result<(), Error> {
+  ) -> Result<PurgeReport, Error> {
     let mods_path = self.get_mods_store_path()?;
     self.purge_mod_from(mod_id, vpks, profile_folder, &mods_path)
   }
@@ -761,7 +773,7 @@ impl ModManager {
     vpks: Vec<String>,
     profile_folder: Option<String>,
     mods_path: &Path,
-  ) -> Result<(), Error> {
+  ) -> Result<PurgeReport, Error> {
     log::info!("Purging mod: {mod_id} (profile: {profile_folder:?})");
     Self::ensure_safe_mod_id(&mod_id)?;
 
@@ -769,10 +781,25 @@ impl ModManager {
 
     // A mod whose download failed never reached the addons directory, which
     // may not exist at all yet. Its downloaded files still have to go.
-    if addons_path.exists() {
-      self.purge_mod_vpks(&mod_id, vpks, &addons_path)?;
+    let report = if addons_path.exists() {
+      self.purge_mod_vpks(&mod_id, vpks, &addons_path)?
     } else {
       log::info!("Addons path does not exist, skipping VPK cleanup: {addons_path:?}");
+      PurgeReport {
+        manifest_cleaned: true,
+        ..Default::default()
+      }
+    };
+
+    // Files the OS would not let go still belong to a mod the user can retry
+    // deleting, so its archive and repository entry stay put.
+    if !report.failed_vpks.is_empty() {
+      log::warn!(
+        "Purge of mod {mod_id} left {} VPK file(s) behind: {:?}",
+        report.failed_vpks.len(),
+        report.failed_vpks
+      );
+      return Ok(report);
     }
 
     self.mod_repository.remove_mod(&mod_id);
@@ -786,7 +813,7 @@ impl ModManager {
       log::warn!("User-mod folder not found, skipping: {user_mod_dir:?}");
     }
 
-    Ok(())
+    Ok(report)
   }
 
   fn purge_mod_vpks(
@@ -794,33 +821,66 @@ impl ModManager {
     mod_id: &str,
     vpks: Vec<String>,
     addons_path: &Path,
-  ) -> Result<(), Error> {
+  ) -> Result<PurgeReport, Error> {
     let mut manifest = ProfileVpkManifest::load(addons_path)?;
-    let mut vpks_to_remove = manifest
-      .mods
-      .get(mod_id)
-      .map(|entry| entry.current_vpks.clone())
-      .unwrap_or_default();
+    let vpks_to_remove =
+      Self::resolve_replaced_vpks(addons_path, mod_id, manifest.mods.get(mod_id), &vpks)?;
 
-    if let Some(local_mod) = self.mod_repository.get_mod(mod_id).cloned() {
-      log::info!("Mod found in memory: {}", local_mod.name);
-      vpks_to_remove.extend(local_mod.installed_vpks);
-    } else {
-      vpks_to_remove.extend(vpks);
-    }
-
-    let mut seen_vpks = HashSet::new();
-    vpks_to_remove.retain(|vpk| seen_vpks.insert(vpk.clone()));
-
-    if !vpks_to_remove.is_empty() {
-      self.vpk_manager.remove_vpks(&vpks_to_remove, addons_path)?;
-    }
-    self
+    let outcome = self
       .vpk_manager
-      .remove_vpks_by_mod_id(addons_path, mod_id)?;
+      .remove_vpks_tolerant(&vpks_to_remove, addons_path);
 
-    manifest.remove_mod(mod_id);
-    manifest.save(addons_path)
+    let mut report = PurgeReport {
+      removed_vpks: outcome.removed,
+      missing_vpks: outcome.missing,
+      failed_vpks: outcome.failed,
+      ..Default::default()
+    };
+
+    if report.failed_vpks.is_empty() {
+      manifest.remove_mod(mod_id);
+      report.manifest_cleaned = true;
+    } else if let Some(entry) = manifest.mods.get_mut(mod_id) {
+      let surviving: HashSet<&str> = report.failed_vpks.iter().map(String::as_str).collect();
+      Self::retain_surviving_vpks(entry, &surviving);
+    }
+
+    manifest.save(addons_path)?;
+    Ok(report)
+  }
+
+  /// Narrow a manifest entry down to the files a partial purge could not delete,
+  /// keeping `original_vpk_names` paired index-wise with whichever list it
+  /// describes so a later disable still renames the right files.
+  fn retain_surviving_vpks(entry: &mut ProfileVpkManifestEntry, surviving: &HashSet<&str>) {
+    let paired = if entry.original_vpk_names.len() == entry.current_vpks.len() {
+      entry.current_vpks.clone()
+    } else if entry.original_vpk_names.len() == entry.disabled_vpks.len() {
+      entry.disabled_vpks.clone()
+    } else {
+      Vec::new()
+    };
+
+    if paired.is_empty() {
+      entry.original_vpk_names.clear();
+    } else {
+      let mut index = 0;
+      entry.original_vpk_names.retain(|_| {
+        let keep = paired
+          .get(index)
+          .is_some_and(|name| surviving.contains(name.as_str()));
+        index += 1;
+        keep
+      });
+    }
+
+    entry
+      .current_vpks
+      .retain(|name| surviving.contains(name.as_str()));
+    entry
+      .disabled_vpks
+      .retain(|name| surviving.contains(name.as_str()));
+    entry.enabled = !entry.current_vpks.is_empty();
   }
 
   /// Reorder all mods based on their current install_order for a specific profile
@@ -2055,6 +2115,105 @@ mod tests {
 
     assert!(!mod_dir.exists());
     assert!(!addons_path.join("pak01_dir.vpk").exists());
+  }
+
+  /// After a restart the in-memory repository is empty; the old code only used
+  /// the frontend list in that case and left disabled/renamed files behind.
+  #[test]
+  fn purge_unions_manifest_frontend_and_prefix_scan_with_an_empty_repository() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    write_vpk(&addons_path, "pak02_dir.vpk");
+    write_vpk(&addons_path, "650634_extra.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "650634",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["a.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mods_store = tempfile::tempdir().unwrap();
+    let mod_dir = downloaded_mod(mods_store.path(), "650634");
+    let mut manager = test_manager(game.path());
+    assert!(manager.mod_repository.get_mod("650634").is_none());
+
+    let report = manager
+      .purge_mod_from(
+        "650634".to_string(),
+        vec!["pak02_dir.vpk".to_string()],
+        None,
+        mods_store.path(),
+      )
+      .unwrap();
+
+    assert!(!addons_path.join("pak01_dir.vpk").exists());
+    assert!(!addons_path.join("pak02_dir.vpk").exists());
+    assert!(!addons_path.join("650634_extra.vpk").exists());
+    assert!(!mod_dir.exists());
+    assert_eq!(report.removed_vpks.len(), 3);
+    assert!(report.missing_vpks.is_empty());
+    assert!(report.failed_vpks.is_empty());
+    assert!(report.manifest_cleaned);
+    assert!(!report.font_cleanup_failed);
+    assert!(
+      ProfileVpkManifest::load(&addons_path)
+        .unwrap()
+        .mods
+        .is_empty()
+    );
+  }
+
+  #[test]
+  fn purge_is_idempotent_when_the_files_are_already_gone() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    let mods_store = tempfile::tempdir().unwrap();
+    let mut manager = test_manager(game.path());
+
+    let report = manager
+      .purge_mod_from(
+        "650634".to_string(),
+        vec!["pak01_dir.vpk".to_string()],
+        None,
+        mods_store.path(),
+      )
+      .unwrap();
+
+    assert!(report.removed_vpks.is_empty());
+    assert_eq!(report.missing_vpks, vec!["pak01_dir.vpk".to_string()]);
+    assert!(report.failed_vpks.is_empty());
+    assert!(report.manifest_cleaned);
+    assert!(!addons_path.join("pak01_dir.vpk").exists());
+  }
+
+  #[test]
+  fn purge_keeps_the_manifest_paired_for_the_files_it_could_not_delete() {
+    let mut entry = ProfileVpkManifestEntry {
+      enabled: true,
+      order: Some(2),
+      current_vpks: vec![
+        "pak01_dir.vpk".to_string(),
+        "pak02_dir.vpk".to_string(),
+        "pak03_dir.vpk".to_string(),
+      ],
+      disabled_vpks: Vec::new(),
+      original_vpk_names: vec![
+        "a.vpk".to_string(),
+        "b.vpk".to_string(),
+        "c.vpk".to_string(),
+      ],
+    };
+
+    let surviving: HashSet<&str> = ["pak02_dir.vpk"].into_iter().collect();
+    ModManager::retain_surviving_vpks(&mut entry, &surviving);
+
+    assert!(entry.enabled);
+    assert_eq!(entry.current_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert_eq!(entry.original_vpk_names, vec!["b.vpk".to_string()]);
   }
 
   #[test]

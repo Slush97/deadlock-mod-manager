@@ -15,7 +15,7 @@ use super::downloads::get_download_manager;
 use super::fonts::{apply_font_cleanup, prepare_font_cleanup};
 use super::state::MANAGER;
 use crate::download_manager::{DownloadFileDto, DownloadTask};
-use crate::mod_manager::manager::StagedUpdate;
+use crate::mod_manager::manager::{PurgeReport, StagedUpdate};
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["gamebanana.com", "deadlockmods.app"];
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -91,29 +91,44 @@ pub async fn purge_mod(
   mod_id: String,
   vpks: Vec<String>,
   profile_folder: Option<String>,
-) -> Result<(), Error> {
+) -> Result<PurgeReport, Error> {
   let game_path = {
     let mod_manager = MANAGER.lock().unwrap();
     mod_manager.get_steam_manager().get_game_path().cloned()
   };
 
-  let prepared_font_cleanup = if let Some(game_path) = game_path.as_ref() {
-    prepare_font_cleanup(game_path, &mod_id)?
-  } else {
-    log::warn!("Skipping font cleanup for mod {mod_id}: game path not configured");
-    None
+  // Fonts are a side stash: failing to tidy them must never strand a mod that is
+  // already half-deleted, so every font failure is reported, not raised.
+  let mut font_cleanup_failed = false;
+  let prepared_font_cleanup = match game_path.as_ref() {
+    Some(game_path) => match prepare_font_cleanup(game_path, &mod_id) {
+      Ok(cleanup) => cleanup,
+      Err(error) => {
+        log::warn!("Failed to prepare font cleanup for mod {mod_id}: {error}");
+        font_cleanup_failed = true;
+        None
+      }
+    },
+    None => {
+      log::warn!("Skipping font cleanup for mod {mod_id}: game path not configured");
+      None
+    }
   };
 
-  {
+  let mut report = {
     let mut mod_manager = MANAGER.lock().unwrap();
-    mod_manager.purge_mod(mod_id.clone(), vpks, profile_folder)?;
+    mod_manager.purge_mod(mod_id.clone(), vpks, profile_folder)?
+  };
+
+  if let Some(cleanup) = prepared_font_cleanup
+    && let Err(error) = apply_font_cleanup(cleanup)
+  {
+    log::warn!("Failed to apply font cleanup for mod {mod_id}: {error}");
+    font_cleanup_failed = true;
   }
 
-  if let Some(cleanup) = prepared_font_cleanup {
-    apply_font_cleanup(cleanup)?;
-  }
-
-  Ok(())
+  report.font_cleanup_failed = font_cleanup_failed;
+  Ok(report)
 }
 
 #[tauri::command]

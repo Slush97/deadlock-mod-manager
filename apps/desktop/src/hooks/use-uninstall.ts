@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useConfirm } from "@/components/providers/alert-dialog";
 import logger from "@/lib/logger";
+import { isPurgeComplete, purgeMod } from "@/lib/mods/purge";
 import { usePersistedStore } from "@/lib/store";
 import { type LocalMod, ModStatus } from "@/types/mods";
 import { isTauriError } from "@/types/tauri";
@@ -37,21 +38,15 @@ const useUninstall = () => {
       const activeProfile = getActiveProfile();
       const profileFolder = activeProfile?.folderName ?? null;
 
-      if (mod.status === ModStatus.Installed) {
-        logger
-          .withMetadata({
-            modId: mod.remoteId,
-            vpks: mod.installedVpks,
-            profileFolder,
-          })
-          .info("Uninstalling mod");
-        if (remove) {
-          await invoke("purge_mod", {
-            modId: mod.remoteId,
-            vpks: mod.installedVpks ?? [],
-            profileFolder,
-          });
-        } else {
+      if (!remove) {
+        if (mod.status === ModStatus.Installed) {
+          logger
+            .withMetadata({
+              modId: mod.remoteId,
+              vpks: mod.installedVpks,
+              profileFolder,
+            })
+            .info("Uninstalling mod");
           await invoke("uninstall_mod", {
             modId: mod.remoteId,
             vpks: mod.installedVpks ?? [],
@@ -60,25 +55,42 @@ const useUninstall = () => {
           setModStatus(mod.remoteId, ModStatus.Downloaded);
           setModEnabledInCurrentProfile(mod.remoteId, false);
         }
-      } else if (remove) {
-        logger
-          .withMetadata({ modId: mod.remoteId, profileFolder })
-          .info("Purging disabled mod");
-        await invoke("purge_mod", {
+
+        toast.success(t("mods.disableSuccess"));
+        return;
+      }
+
+      logger
+        .withMetadata({
           modId: mod.remoteId,
-          vpks: [],
+          vpks: mod.installedVpks,
+          status: mod.status,
           profileFolder,
+        })
+        .info("Purging mod");
+      const report = await purgeMod(mod, profileFolder);
+
+      if (!isPurgeComplete(report)) {
+        logger
+          .withMetadata({ modId: mod.remoteId, report })
+          .warn("Purge left files behind");
+        toast.error(t("mods.deleteError"), {
+          description: t("mods.deleteErrorVpkInUse"),
         });
+        return;
       }
 
-      if (remove) {
-        removeMod(mod.remoteId);
-        refetchVpkScan();
+      removeMod(mod.remoteId);
+      refetchVpkScan();
+
+      if (report.fontCleanupFailed) {
+        toast.warning(t("mods.deleteSuccess"), {
+          description: t("mods.deleteWarningFontCleanup"),
+        });
+        return;
       }
 
-      toast.success(
-        remove ? t("mods.deleteSuccess") : t("mods.disableSuccess"),
-      );
+      toast.success(t("mods.deleteSuccess"));
     } catch (error) {
       // Tauri rejects with a plain {kind, message} object, which `errorOnly`
       // renders as an empty line.

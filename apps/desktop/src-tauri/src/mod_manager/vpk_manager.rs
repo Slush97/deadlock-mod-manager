@@ -29,6 +29,14 @@ pub struct StagedVpk {
   pub archive_name: String,
 }
 
+/// What a tolerant removal pass actually managed to do, file by file.
+#[derive(Debug, Default)]
+pub struct VpkRemovalOutcome {
+  pub removed: Vec<String>,
+  pub missing: Vec<String>,
+  pub failed: Vec<String>,
+}
+
 /// How to handle enabled VPK files that are recorded but missing on disk.
 pub enum MissingVpkPolicy {
   /// Fail if any recorded enabled VPK file is missing (variant switch, swap).
@@ -512,6 +520,40 @@ impl VpkManager {
     }
 
     Ok(())
+  }
+
+  /// Best-effort removal for purges: a name that is already gone is reported,
+  /// not fatal, so a retried purge converges instead of erroring on the files it
+  /// removed the first time; a file the OS refuses to delete is reported too,
+  /// leaving the caller to decide what survives.
+  pub fn remove_vpks_tolerant(
+    &self,
+    vpk_names: &[String],
+    addons_path: &Path,
+  ) -> VpkRemovalOutcome {
+    let mut outcome = VpkRemovalOutcome::default();
+
+    for vpk_name in vpk_names {
+      let vpk_path = addons_path.join(vpk_name);
+      if !vpk_path.exists() {
+        log::info!("VPK already gone, nothing to remove: {vpk_name}");
+        outcome.missing.push(vpk_name.clone());
+        continue;
+      }
+
+      match fs_retry::retry_file_operation("remove", vpk_name, || fs::remove_file(&vpk_path)) {
+        Ok(()) => {
+          log::info!("Removed VPK: {vpk_name}");
+          outcome.removed.push(vpk_name.clone());
+        }
+        Err(e) => {
+          log::error!("Failed to remove VPK {vpk_name} (file may be in use): {e}");
+          outcome.failed.push(vpk_name.clone());
+        }
+      }
+    }
+
+    outcome
   }
 
   pub fn clear_all_vpks(&self, addons_path: &Path) -> Result<(), Error> {
@@ -1000,24 +1042,6 @@ impl VpkManager {
     }
 
     Ok(renamed.into_iter().map(|(prefixed, _)| prefixed).collect())
-  }
-
-  /// Remove all VPK files matching a mod ID prefix
-  pub fn remove_vpks_by_mod_id(&self, addons_path: &Path, mod_id: &str) -> Result<(), Error> {
-    let prefixed_vpks = self.find_prefixed_vpks(addons_path, mod_id)?;
-
-    Self::ensure_existing_vpks_writable_for_removal(addons_path, &prefixed_vpks, "prefixed VPK")?;
-
-    // All files are accessible, safe to delete
-    for vpk_name in prefixed_vpks {
-      let vpk_path = addons_path.join(&vpk_name);
-      if vpk_path.exists() {
-        self.filesystem.remove_file(&vpk_path)?;
-        log::info!("Removed prefixed VPK: {vpk_name}");
-      }
-    }
-
-    Ok(())
   }
 
   /// Extract mod ID from a prefixed VPK filename
