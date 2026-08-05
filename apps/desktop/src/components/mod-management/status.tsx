@@ -13,9 +13,12 @@ const Status = ({ status }: { status: ModStatus }) => {
       case ModStatus.Downloading:
       case ModStatus.Extracting:
       case ModStatus.Paused:
+      case ModStatus.Removing:
         return Loader2;
       case ModStatus.Installed:
         return Check;
+      case ModStatus.Removed:
+      case ModStatus.FailedToRemove:
       case ModStatus.Error:
         return X;
       default:
@@ -35,6 +38,12 @@ const Status = ({ status }: { status: ModStatus }) => {
         return t("modStatus.paused");
       case ModStatus.Installed:
         return t("modStatus.installed");
+      case ModStatus.Removing:
+        return t("modStatus.removing");
+      case ModStatus.Removed:
+        return t("modStatus.removed");
+      case ModStatus.FailedToRemove:
+        return t("modStatus.failedToRemove");
       case ModStatus.Error:
         return t("modStatus.error");
       default:
@@ -47,7 +56,9 @@ const Status = ({ status }: { status: ModStatus }) => {
       <StatusIcon
         className={cn("h-4 w-4", {
           "animate-spin":
-            status === ModStatus.Downloading || status === ModStatus.Extracting,
+            status === ModStatus.Downloading ||
+            status === ModStatus.Extracting ||
+            status === ModStatus.Removing,
         })}
       />
       {StatusText}

@@ -9,11 +9,10 @@ type StateTransitionError = {
   targetStatus: ModStatus;
 };
 
-/**
- * Defines the valid transitions between document statuses
- *
- * NOTE: this is an example, it might not be necessary after all.
- */
+// Deleting a mod is offered from every card regardless of what the mod is
+// doing, so `Removing` has to be reachable from every state — including the
+// terminal-looking failures, whose leftover files are exactly what the purge is
+// there to clear.
 const VALID_TRANSITIONS: Record<ModStatus, ModStatus[]> = {
   [ModStatus.Downloading]: [
     ModStatus.Extracting,
@@ -21,13 +20,19 @@ const VALID_TRANSITIONS: Record<ModStatus, ModStatus[]> = {
     ModStatus.Installed,
     ModStatus.FailedToDownload,
     ModStatus.Paused,
+    ModStatus.Removing,
   ],
   [ModStatus.Extracting]: [
     ModStatus.Downloaded,
     ModStatus.Installed,
     ModStatus.FailedToDownload,
+    ModStatus.Removing,
   ],
-  [ModStatus.Paused]: [ModStatus.Downloading, ModStatus.FailedToDownload],
+  [ModStatus.Paused]: [
+    ModStatus.Downloading,
+    ModStatus.FailedToDownload,
+    ModStatus.Removing,
+  ],
   [ModStatus.Downloaded]: [
     ModStatus.Installing,
     ModStatus.Removing,
@@ -37,6 +42,7 @@ const VALID_TRANSITIONS: Record<ModStatus, ModStatus[]> = {
     ModStatus.Installed,
     ModStatus.FailedToInstall,
     ModStatus.Downloaded,
+    ModStatus.Removing,
   ],
   [ModStatus.Installed]: [
     ModStatus.Downloading,
@@ -46,14 +52,23 @@ const VALID_TRANSITIONS: Record<ModStatus, ModStatus[]> = {
   ],
   [ModStatus.Removing]: [ModStatus.Removed, ModStatus.FailedToRemove],
   [ModStatus.Removed]: [ModStatus.Error],
-  [ModStatus.FailedToInstall]: [ModStatus.Downloaded, ModStatus.Error],
-  [ModStatus.FailedToDownload]: [ModStatus.Error, ModStatus.Downloading],
+  [ModStatus.FailedToInstall]: [
+    ModStatus.Downloaded,
+    ModStatus.Removing,
+    ModStatus.Error,
+  ],
+  [ModStatus.FailedToDownload]: [
+    ModStatus.Error,
+    ModStatus.Downloading,
+    ModStatus.Removing,
+  ],
   [ModStatus.FailedToRemove]: [
     ModStatus.Installed,
     ModStatus.Downloaded,
+    ModStatus.Removing,
     ModStatus.Error,
   ],
-  [ModStatus.Error]: [],
+  [ModStatus.Error]: [ModStatus.Removing],
 };
 
 /**

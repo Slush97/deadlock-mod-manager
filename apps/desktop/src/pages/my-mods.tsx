@@ -207,24 +207,17 @@ const GridModCard = ({ mod }: { mod: LocalMod }) => {
   const isDisabled = mod.status !== ModStatus.Installed;
   const navigate = useNavigate();
   const { uninstall } = useUninstall();
-  const [deleting, setDeleting] = useState(false);
+  const deleting = mod.status === ModStatus.Removing;
   const CardWrapper = useThemeOverride("cardWrapper");
   const modOptions = useModOptions(mod);
 
   const { shouldBlur, handleNSFWToggle, nsfwSettings } = useNSFWBlur(mod);
 
   const deleteMod = async () => {
-    if (!mod) {
-      return;
-    }
-
     try {
-      setDeleting(true);
       await uninstall(mod, true);
     } catch (error) {
       toast.error(`Failed to remove mod: ${getErrorMessage(error)}`);
-    } finally {
-      setDeleting(false);
     }
   };
 
@@ -369,23 +362,16 @@ const ListModCard = ({ mod }: { mod: LocalMod }) => {
   const isInstalling = mod.status === ModStatus.Installing;
   const navigate = useNavigate();
   const { uninstall } = useUninstall();
-  const [deleting, setDeleting] = useState(false);
+  const deleting = mod.status === ModStatus.Removing;
   const modOptions = useModOptions(mod);
 
   const { shouldBlur, handleNSFWToggle, nsfwSettings } = useNSFWBlur(mod);
 
   const deleteMod = async () => {
-    if (!mod) {
-      return;
-    }
-
     try {
-      setDeleting(true);
       await uninstall(mod, true);
     } catch (error) {
       toast.error(`Failed to remove mod: ${getErrorMessage(error)}`);
-    } finally {
-      setDeleting(false);
     }
   };
 

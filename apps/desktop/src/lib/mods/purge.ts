@@ -32,6 +32,13 @@ export const purgeMod = async (
   mod: LocalMod,
   profileFolder: string | null,
 ): Promise<PurgeModReport> => {
+  const { setModStatus } = usePersistedStore.getState();
+
+  // Marking the mod first is what drives the per-card spinner, and it also
+  // parks the mod in a state the download listeners cannot transition out of,
+  // so a cancelled download can no longer flip it back mid-purge.
+  setModStatus(mod.remoteId, ModStatus.Removing);
+
   // A download still running would write its files back in after the purge, so
   // it has to stop first. Failing to cancel only means it already finished.
   if (IN_FLIGHT_STATUSES.has(mod.status)) {
@@ -44,11 +51,22 @@ export const purgeMod = async (
     }
   }
 
-  return await invoke<PurgeModReport>("purge_mod", {
-    modId: mod.remoteId,
-    vpks: mod.installedVpks ?? [],
-    profileFolder,
-  });
+  try {
+    const report = await invoke<PurgeModReport>("purge_mod", {
+      modId: mod.remoteId,
+      vpks: mod.installedVpks ?? [],
+      profileFolder,
+    });
+
+    setModStatus(
+      mod.remoteId,
+      isPurgeComplete(report) ? ModStatus.Removed : ModStatus.FailedToRemove,
+    );
+    return report;
+  } catch (error) {
+    setModStatus(mod.remoteId, ModStatus.FailedToRemove);
+    throw error;
+  }
 };
 
 /**

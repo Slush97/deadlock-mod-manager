@@ -62,6 +62,7 @@ mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
 
 const { ModStatus } = await import("@/types/mods");
 const { downloadManager } = await import("@/lib/download/manager");
+const { usePersistedStore } = await import("@/lib/store");
 const { compactProfileModOrder, isPurgeComplete, purgeMod, purgeMods } =
   await import("./purge");
 
@@ -127,6 +128,21 @@ describe("isPurgeComplete", () => {
   });
 });
 
+const seedStore = (mods: LocalMod[]) => {
+  const { activeProfileId, profiles } = usePersistedStore.getState();
+  usePersistedStore.setState({
+    localMods: mods,
+    profiles: {
+      ...profiles,
+      [activeProfileId]: { ...profiles[activeProfileId], mods },
+    },
+  });
+};
+
+const statusOf = (remoteId: string) =>
+  usePersistedStore.getState().localMods.find((m) => m.remoteId === remoteId)
+    ?.status;
+
 describe("purgeMod", () => {
   it("sends the mod's known vpks and the profile folder", async () => {
     await purgeMod(makeMod("1", { installedVpks: ["pak02_dir.vpk"] }), "p1");
@@ -163,6 +179,64 @@ describe("purgeMod", () => {
 
     expect(cancelledDownloads).toEqual(["8"]);
     expect(report.manifestCleaned).toBe(true);
+  });
+});
+
+describe("purgeMod status wiring", () => {
+  it("marks the mod removing while the purge runs and removed once it is clean", async () => {
+    const mod = makeMod("1");
+    seedStore([mod]);
+
+    const seen: (string | undefined)[] = [];
+    invokeImpl = async () => {
+      seen.push(statusOf("1"));
+      return completeReport();
+    };
+
+    await purgeMod(mod, null);
+
+    expect(seen).toEqual([ModStatus.Removing]);
+    expect(statusOf("1")).toBe(ModStatus.Removed);
+  });
+
+  it("marks the mod failed to remove when files survive", async () => {
+    const mod = makeMod("2");
+    seedStore([mod]);
+    invokeImpl = async () => ({
+      ...completeReport(),
+      failedVpks: ["pak01_dir.vpk"],
+    });
+
+    await purgeMod(mod, null);
+
+    expect(statusOf("2")).toBe(ModStatus.FailedToRemove);
+  });
+
+  it("marks the mod failed to remove when the command rejects", async () => {
+    const mod = makeMod("3");
+    seedStore([mod]);
+    invokeImpl = async () => {
+      throw new Error("locked");
+    };
+
+    await expect(purgeMod(mod, null)).rejects.toThrow("locked");
+    expect(statusOf("3")).toBe(ModStatus.FailedToRemove);
+  });
+
+  it("reaches removing from a mod stranded in the error state", async () => {
+    const mod = makeMod("4", { status: ModStatus.Error });
+    seedStore([mod]);
+
+    const seen: (string | undefined)[] = [];
+    invokeImpl = async () => {
+      seen.push(statusOf("4"));
+      return completeReport();
+    };
+
+    await purgeMod(mod, null);
+
+    expect(seen).toEqual([ModStatus.Removing]);
+    expect(statusOf("4")).toBe(ModStatus.Removed);
   });
 });
 
