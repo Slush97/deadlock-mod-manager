@@ -883,32 +883,40 @@ impl ModManager {
     entry.enabled = !entry.current_vpks.is_empty();
   }
 
-  /// Reorder all mods based on their current install_order for a specific profile
-  fn reorder_all_mods_for_profile(&mut self, profile_folder: Option<String>) -> Result<(), Error> {
+  /// Close the pak-number holes a purge leaves behind and write the resulting
+  /// dense order back into the manifest. Relative order comes from where the
+  /// files actually sit on disk, not from `entry.order`: a purge must not move
+  /// anything, and entries with no recorded order would otherwise all be flung
+  /// to the end of the load order.
+  pub fn reorder_all_mods_for_profile(
+    &mut self,
+    profile_folder: Option<String>,
+  ) -> Result<(), Error> {
     let addons_path = self.get_addons_path(profile_folder.as_deref())?;
 
-    log::info!("Reordering all mods based on install order for profile: {profile_folder:?}");
+    log::info!("Compacting mod load order for profile: {profile_folder:?}");
 
     let mut manifest = ProfileVpkManifest::load(&addons_path)?;
     let mut manifest_changed = false;
-    let mut ordered_manifest_entries = Vec::new();
-    for (mod_id, entry) in &mut manifest.mods {
+    for entry in manifest.mods.values_mut() {
       manifest_changed |= Self::reconcile_manifest_entry_for_reorder(&addons_path, entry, &[]);
-
-      if entry.enabled && !entry.current_vpks.is_empty() {
-        ordered_manifest_entries.push((
-          mod_id.clone(),
-          entry.order.unwrap_or(UNORDERED_FALLBACK_ORDER),
-          entry.current_vpks.clone(),
-        ));
-      }
     }
-    ordered_manifest_entries.sort_by_key(|(_, order, _)| *order);
 
-    let mod_vpk_mapping: Vec<(String, Vec<String>)> = ordered_manifest_entries
-      .into_iter()
-      .map(|(mod_id, _, vpks)| (mod_id, vpks))
-      .collect();
+    let ordered_ids = Self::ordered_reorder_mod_ids(&manifest, &[]);
+    let mut mod_vpk_mapping = Vec::with_capacity(ordered_ids.len());
+    for (index, mod_id) in ordered_ids.iter().enumerate() {
+      let Some(entry) = manifest.mods.get_mut(mod_id) else {
+        continue;
+      };
+
+      let order = index as u32;
+      if entry.order != Some(order) {
+        entry.order = Some(order);
+        manifest_changed = true;
+      }
+
+      mod_vpk_mapping.push((mod_id.clone(), entry.current_vpks.clone()));
+    }
 
     if mod_vpk_mapping.is_empty() {
       if manifest_changed {
@@ -2214,6 +2222,104 @@ mod tests {
     assert!(entry.enabled);
     assert_eq!(entry.current_vpks, vec!["pak02_dir.vpk".to_string()]);
     assert_eq!(entry.original_vpk_names, vec!["b.vpk".to_string()]);
+  }
+
+  /// A deleted mod leaves a gap in the pak sequence; compaction closes it
+  /// without disturbing the numbers a user-placed VPK occupies.
+  #[test]
+  fn compaction_after_a_purge_closes_the_hole_and_skips_unmanaged_numbers() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak02_dir.vpk"), b"user placed").unwrap();
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    write_vpk(&addons_path, "pak03_dir.vpk");
+    write_vpk(&addons_path, "pak04_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.mark_enabled(
+      "middle",
+      vec!["pak03_dir.vpk".to_string()],
+      vec!["middle.vpk".to_string()],
+      Some(1),
+    );
+    manifest.mark_enabled(
+      "last",
+      vec!["pak04_dir.vpk".to_string()],
+      vec!["last.vpk".to_string()],
+      Some(2),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mods_store = tempfile::tempdir().unwrap();
+    let mut manager = test_manager(game.path());
+    manager
+      .purge_mod_from("middle".to_string(), Vec::new(), None, mods_store.path())
+      .unwrap();
+    manager.reorder_all_mods_for_profile(None).unwrap();
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(
+      saved.mods["first"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+    assert_eq!(saved.mods["first"].order, Some(0));
+    assert_eq!(
+      saved.mods["last"].current_vpks,
+      vec!["pak03_dir.vpk".to_string()]
+    );
+    assert_eq!(saved.mods["last"].order, Some(1));
+    assert!(!saved.mods.contains_key("middle"));
+    assert_eq!(
+      fs::read(addons_path.join("pak02_dir.vpk")).unwrap(),
+      b"user placed"
+    );
+    assert!(!addons_path.join("pak04_dir.vpk").exists());
+  }
+
+  /// Compaction must not reshuffle by manifest order: an entry that never had
+  /// one used to sort to the very end of the load order.
+  #[test]
+  fn compaction_keeps_order_less_entries_where_they_sit_on_disk() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak02_dir.vpk");
+    write_vpk(&addons_path, "pak05_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "unordered",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["unordered.vpk".to_string()],
+      None,
+    );
+    manifest.mark_enabled(
+      "ordered",
+      vec!["pak05_dir.vpk".to_string()],
+      vec!["ordered.vpk".to_string()],
+      Some(7),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    manager.reorder_all_mods_for_profile(None).unwrap();
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["unordered"].order, Some(0));
+    assert_eq!(
+      saved.mods["unordered"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+    assert_eq!(saved.mods["ordered"].order, Some(1));
+    assert_eq!(
+      saved.mods["ordered"].current_vpks,
+      vec!["pak02_dir.vpk".to_string()]
+    );
   }
 
   #[test]

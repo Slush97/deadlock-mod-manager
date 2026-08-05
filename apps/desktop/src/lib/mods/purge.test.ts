@@ -62,7 +62,8 @@ mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
 
 const { ModStatus } = await import("@/types/mods");
 const { downloadManager } = await import("@/lib/download/manager");
-const { isPurgeComplete, purgeMod, purgeMods } = await import("./purge");
+const { compactProfileModOrder, isPurgeComplete, purgeMod, purgeMods } =
+  await import("./purge");
 
 const realCancelDownload = downloadManager.cancelDownload.bind(downloadManager);
 
@@ -222,5 +223,24 @@ describe("purgeMods", () => {
 
     expect(invokeCalls.map((call) => call.args.modId)).toEqual(["1", "2"]);
     expect(purged).toEqual(["2"]);
+  });
+});
+
+describe("compactProfileModOrder", () => {
+  it("compacts the profile and refreshes the store projection", async () => {
+    await compactProfileModOrder("p1");
+
+    expect(invokeCalls.map((call) => call.name)).toContain(
+      "compact_profile_mod_order",
+    );
+    expect(invokeCalls[0]?.args).toEqual({ profileFolder: "p1" });
+  });
+
+  it("does not throw when compaction fails", async () => {
+    invokeImpl = async () => {
+      throw new Error("locked");
+    };
+
+    await compactProfileModOrder(null);
   });
 });

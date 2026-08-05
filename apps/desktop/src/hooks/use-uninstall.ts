@@ -3,7 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useConfirm } from "@/components/providers/alert-dialog";
 import logger from "@/lib/logger";
-import { isPurgeComplete, purgeMod } from "@/lib/mods/purge";
+import {
+  compactProfileModOrder,
+  isPurgeComplete,
+  purgeMod,
+} from "@/lib/mods/purge";
 import { usePersistedStore } from "@/lib/store";
 import { type LocalMod, ModStatus } from "@/types/mods";
 import { isTauriError } from "@/types/tauri";
@@ -81,6 +85,7 @@ const useUninstall = () => {
       }
 
       removeMod(mod.remoteId);
+      await compactProfileModOrder(profileFolder);
       refetchVpkScan();
 
       if (report.fontCleanupFailed) {

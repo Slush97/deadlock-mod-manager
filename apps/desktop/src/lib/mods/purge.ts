@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { downloadManager } from "@/lib/download/manager";
 import { createLogger } from "@/lib/logger";
+import { usePersistedStore } from "@/lib/store";
 import { type LocalMod, ModStatus } from "@/types/mods";
 
 const logger = createLogger("purge");
@@ -48,6 +49,26 @@ export const purgeMod = async (
     vpks: mod.installedVpks ?? [],
     profileFolder,
   });
+};
+
+/**
+ * Close the pak-number hole a purge leaves behind and pull the resulting order
+ * back into the store. Best-effort: the deletion itself already succeeded, and
+ * the next compaction or startup recovery converges anyway.
+ */
+export const compactProfileModOrder = async (
+  profileFolder: string | null,
+): Promise<void> => {
+  try {
+    await invoke("compact_profile_mod_order", { profileFolder });
+    const { activeProfileId, syncProfileEnabledMods } =
+      usePersistedStore.getState();
+    await syncProfileEnabledMods(activeProfileId);
+  } catch (error) {
+    logger
+      .withMetadata({ profileFolder, error })
+      .warn("Failed to compact mod load order after purging");
+  }
 };
 
 /**

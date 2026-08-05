@@ -83,7 +83,7 @@ import { getCustomSettings } from "@/lib/api-client";
 import { AUTOEXEC_LAUNCH_OPTION_ID } from "@/lib/autoexec/constants";
 import { SortType } from "@/lib/constants";
 import logger from "@/lib/logger";
-import { purgeMods } from "@/lib/mods/purge";
+import { compactProfileModOrder, purgeMods } from "@/lib/mods/purge";
 import { STALE_TIME_LOCAL } from "@/lib/query-constants";
 import { usePersistedStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -515,6 +515,7 @@ const CustomSettings = ({ value }: { value?: string }) => {
     const retained = await purgeMods(targets, profileFolder, (mod) =>
       removeMod(mod.remoteId),
     );
+    await compactProfileModOrder(profileFolder);
 
     if (retained.length > 0) {
       toast.error(

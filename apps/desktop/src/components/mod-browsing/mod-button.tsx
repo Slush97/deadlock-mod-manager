@@ -34,7 +34,7 @@ import { useModDownloads } from "@/hooks/use-mod-downloads";
 import useUninstall from "@/hooks/use-uninstall";
 import logger from "@/lib/logger";
 import { resolveLocalModHero } from "@/lib/mods/hero-resolution";
-import { purgeMods } from "@/lib/mods/purge";
+import { compactProfileModOrder, purgeMods } from "@/lib/mods/purge";
 import { usePersistedStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { type LocalMod, ModStatus } from "@/types/mods";
@@ -173,6 +173,7 @@ const ModButton = ({ remoteMod, variant = "default" }: ModButtonProps) => {
       const retained = await purgeMods([mod], profileFolder, (purged) =>
         removeMod(purged.remoteId),
       );
+      await compactProfileModOrder(profileFolder);
 
       if (retained.length > 0) {
         toast.error(t("mods.deleteError"), {

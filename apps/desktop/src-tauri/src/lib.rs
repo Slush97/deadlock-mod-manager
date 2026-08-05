@@ -217,6 +217,7 @@ pub fn run() {
       commands::profiles::get_profile_vpk_manifest,
       commands::profiles::hydrate_mods_from_manifest,
       commands::profiles::recover_pending_reorder,
+      commands::profiles::compact_profile_mod_order,
       commands::profiles::seed_profile_vpk_manifest_entries,
       commands::profiles::delete_profile_vpk,
       commands::profiles::show_profile_vpk_in_folder,

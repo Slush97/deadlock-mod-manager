@@ -593,6 +593,16 @@ pub async fn recover_pending_reorder(
   mod_manager.recover_pending_reorder(profile_folder)
 }
 
+/// Called after a purge rather than from inside it: clearing every mod runs one
+/// purge per mod, and compacting in each of them would rename the whole profile
+/// once per deletion. One pass afterwards leaves the same result, and the
+/// manifest describes a hole truthfully in the meantime.
+#[tauri::command]
+pub async fn compact_profile_mod_order(profile_folder: Option<String>) -> Result<(), Error> {
+  let mut mod_manager = MANAGER.lock().unwrap();
+  mod_manager.reorder_all_mods_for_profile(profile_folder)
+}
+
 #[tauri::command]
 pub async fn hydrate_mods_from_manifest(
   profile_folder: Option<String>,
