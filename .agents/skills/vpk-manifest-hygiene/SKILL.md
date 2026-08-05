@@ -32,7 +32,7 @@ Concretely, any code path that does one of the following must call the correspon
 
 Look at the current call sites for reference:
 
-- `manager.rs` — `enable_mod`, `disable_mod`, `uninstall_mod`, `reorder_mods`, `replace_vpk_files`
+- `manager.rs` — `enable_mod`, `disable_mod`, `uninstall_mod`, `reorder_mods_by_remote_id`, `replace_vpk_files`
 - `mods.rs` — `persist_analyzed_mod`, `swap_mod_options`, `switch_download_variant`
 - `profiles.rs` — `import_profile`
 
