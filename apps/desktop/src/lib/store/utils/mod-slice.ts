@@ -1,5 +1,6 @@
 import logger from "@/lib/logger";
 import type { LocalMod } from "@/types/mods";
+import type { ModProfile, ProfileId } from "@/types/profiles";
 import type { State } from "..";
 
 export type ModSliceState = Pick<
@@ -7,23 +8,40 @@ export type ModSliceState = Pick<
   "localMods" | "profiles" | "activeProfileId"
 >;
 
+// The writers map over the whole array but only ever rebuild the mods they
+// touch, so an untouched array can keep its identity and spare every profile
+// that doesn't hold the mod a needless rewrite (and its subscribers a render).
+const mapMods = (
+  mods: LocalMod[],
+  updateMods: (mods: LocalMod[]) => LocalMod[],
+): LocalMod[] => {
+  const next = updateMods(mods);
+  return next.length === mods.length &&
+    next.every((mod, index) => mod === mods[index])
+    ? mods
+    : next;
+};
+
 export const applyToModsAndActiveProfile = (
   state: ModSliceState,
   updateMods: (mods: LocalMod[]) => LocalMod[],
 ) => {
+  const localMods = mapMods(state.localMods, updateMods);
   const activeProfile = state.profiles[state.activeProfileId];
+  if (!activeProfile) {
+    return { localMods, profiles: state.profiles };
+  }
 
+  const mods = mapMods(activeProfile.mods, updateMods);
   return {
-    localMods: updateMods(state.localMods),
-    profiles: activeProfile
-      ? {
-          ...state.profiles,
-          [state.activeProfileId]: {
-            ...activeProfile,
-            mods: updateMods(activeProfile.mods),
+    localMods,
+    profiles:
+      mods === activeProfile.mods
+        ? state.profiles
+        : {
+            ...state.profiles,
+            [state.activeProfileId]: { ...activeProfile, mods },
           },
-        }
-      : state.profiles,
   };
 };
 
@@ -31,17 +49,25 @@ export const applyToModsAndAllProfiles = (
   state: ModSliceState,
   updateMods: (mods: LocalMod[]) => LocalMod[],
 ) => {
+  const profiles = {} as Record<ProfileId, ModProfile>;
+  let anyProfileChanged = false;
+
+  for (const [profileId, profile] of Object.entries(state.profiles) as [
+    ProfileId,
+    ModProfile,
+  ][]) {
+    const mods = mapMods(profile.mods, updateMods);
+    if (mods === profile.mods) {
+      profiles[profileId] = profile;
+      continue;
+    }
+    anyProfileChanged = true;
+    profiles[profileId] = { ...profile, mods };
+  }
+
   return {
-    localMods: updateMods(state.localMods),
-    profiles: Object.fromEntries(
-      Object.entries(state.profiles).map(([profileId, profile]) => [
-        profileId,
-        {
-          ...profile,
-          mods: updateMods(profile.mods),
-        },
-      ]),
-    ),
+    localMods: mapMods(state.localMods, updateMods),
+    profiles: anyProfileChanged ? profiles : state.profiles,
   };
 };
 

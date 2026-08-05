@@ -37,7 +37,9 @@ const fetchInBatches = async (
 
 export const useDownloadsMigration = () => {
   const localMods = usePersistedStore((state) => state.localMods);
-  const setModDownloads = usePersistedStore((state) => state.setModDownloads);
+  const setModDownloadsBatch = usePersistedStore(
+    (state) => state.setModDownloadsBatch,
+  );
   const didRun = useRef(false);
 
   useEffect(() => {
@@ -58,11 +60,19 @@ export const useDownloadsMigration = () => {
       .info("Starting downloads backfill migration");
 
     const remoteIds = modsNeedingMigration.map((m) => m.remoteId);
+    // One store write for the whole backfill: a write per mod would rewrite the
+    // library array (and re-render every subscriber) once per fetched mod.
+    const fetched: Array<[string, ModDownloadItem[]]> = [];
 
     fetchInBatches(remoteIds, (remoteId, downloads) => {
-      setModDownloads(remoteId, downloads);
+      fetched.push([remoteId, downloads]);
     }).then(() => {
-      logger.info("Downloads backfill migration complete");
+      if (fetched.length > 0) {
+        setModDownloadsBatch(fetched);
+      }
+      logger
+        .withMetadata({ migrated: fetched.length })
+        .info("Downloads backfill migration complete");
     });
-  }, [localMods, setModDownloads]);
+  }, [localMods, setModDownloadsBatch]);
 };

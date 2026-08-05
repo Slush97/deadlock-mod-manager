@@ -64,6 +64,9 @@ export type ModsState = {
     downloads: ModDownloadItem[],
   ) => void;
   setModDownloads: (remoteId: string, downloads: ModDownloadItem[]) => void;
+  setModDownloadsBatch: (
+    downloadsByRemoteId: Array<[string, ModDownloadItem[]]>,
+  ) => void;
   refreshModMetadata: (remoteId: string, mod: ModDto) => void;
   setActiveVariantArchive: (remoteId: string, archiveName: string) => void;
   getModProgress: (remoteId: string) => ModProgress | undefined;
@@ -436,6 +439,20 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
         mods.map((mod) =>
           mod.remoteId === remoteId ? { ...mod, downloads } : mod,
         );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
+
+  setModDownloadsBatch: (
+    downloadsByRemoteId: Array<[string, ModDownloadItem[]]>,
+  ) =>
+    set((state) => {
+      const downloadsMap = new Map(downloadsByRemoteId);
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) => {
+          const downloads = downloadsMap.get(mod.remoteId);
+          return downloads ? { ...mod, downloads } : mod;
+        });
 
       return applyToModsAndActiveProfile(state, updateMods);
     }),

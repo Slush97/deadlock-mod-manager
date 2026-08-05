@@ -298,6 +298,57 @@ describe("refreshModMetadata", () => {
     expect(mod.usesCriticalPaths).toBeUndefined();
     expect(mod.heroOverride).toBe("bebop");
   });
+
+  it("leaves profiles that do not hold the mod untouched", () => {
+    seed([installed()], { other: [makeMod("2")] });
+    const before = usePersistedStore.getState().profiles[profileId("other")];
+
+    usePersistedStore
+      .getState()
+      .refreshModMetadata("1", makeDto("1", { filesUpdatedAt }));
+
+    expect(usePersistedStore.getState().profiles[profileId("other")]).toBe(
+      before,
+    );
+  });
+});
+
+const downloads = (name: string) => [
+  { url: `https://example.test/${name}`, name, size: 1 },
+];
+
+describe("setModDownloadsBatch", () => {
+  it("applies every entry in a single store write", () => {
+    seed([makeMod("1"), makeMod("2"), makeMod("3")]);
+
+    let writes = 0;
+    const unsubscribe = usePersistedStore.subscribe(() => {
+      writes += 1;
+    });
+    usePersistedStore.getState().setModDownloadsBatch([
+      ["1", downloads("a.zip")],
+      ["3", downloads("c.zip")],
+    ]);
+    unsubscribe();
+
+    expect(writes).toBe(1);
+    const mods = usePersistedStore.getState().localMods;
+    expect(mods[0].downloads?.[0].name).toBe("a.zip");
+    expect(mods[1].downloads).toBeUndefined();
+    expect(mods[2].downloads?.[0].name).toBe("c.zip");
+    expect(activeProfileMods()).toEqual(mods);
+  });
+
+  it("keeps the mods it does not name identical", () => {
+    seed([makeMod("1"), makeMod("2")]);
+    const untouched = usePersistedStore.getState().localMods[1];
+
+    usePersistedStore
+      .getState()
+      .setModDownloadsBatch([["1", downloads("a.zip")]]);
+
+    expect(usePersistedStore.getState().localMods[1]).toBe(untouched);
+  });
 });
 
 describe("downloadedAt", () => {
