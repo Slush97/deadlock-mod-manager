@@ -9,6 +9,16 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
+const LEGACY_REORDER_DIR: &str = "temp_reorder";
+
+/// Where each journalled VPK ended up after an interrupted reorder was recovered.
+pub struct RecoveredReorder {
+  /// One name per journal entry, in journal order.
+  pub resolved_names: Vec<String>,
+  /// Only the files this recovery actually moved.
+  pub restored_vpks: Vec<String>,
+}
+
 /// How to handle enabled VPK files that are recorded but missing on disk.
 pub enum MissingVpkPolicy {
   /// Fail if any recorded enabled VPK file is missing (variant switch, swap).
@@ -232,6 +242,144 @@ impl VpkManager {
     }
 
     entries
+  }
+
+  /// Puts every file still parked under a `.vpk.tmp` staging name back onto a
+  /// real VPK name, using the journal's recorded old/tmp/final facts.
+  pub fn recover_reorder_journal(
+    &self,
+    addons_path: &Path,
+    journal: &ReorderJournal,
+  ) -> Result<RecoveredReorder, Error> {
+    let staged: Vec<bool> = journal
+      .entries
+      .iter()
+      .map(|entry| addons_path.join(&entry.tmp_name).is_file())
+      .collect();
+    let staged_count = staged.iter().filter(|is_staged| **is_staged).count();
+
+    if staged_count == 0 {
+      // No file is stranded, so disk holds either the whole old arrangement or
+      // the whole new one and the manifest already matches. Guessing which one
+      // would only risk relabelling entries that are already correct.
+      return Ok(RecoveredReorder {
+        resolved_names: Vec::new(),
+        restored_vpks: Vec::new(),
+      });
+    }
+
+    // Both phases walk the journal in order, so a leading run of staged files
+    // means staging was interrupted and a trailing run means promotion was.
+    let interrupted_during_promotion = staged_count < journal.entries.len() && !staged[0];
+
+    let mut resolved_names: Vec<String> = journal
+      .entries
+      .iter()
+      .zip(&staged)
+      .map(|(entry, is_staged)| {
+        if *is_staged {
+          String::new()
+        } else if interrupted_during_promotion {
+          entry.final_name.clone()
+        } else {
+          entry.old_name.clone()
+        }
+      })
+      .collect();
+    let mut restored_vpks = Vec::with_capacity(staged_count);
+
+    for (index, entry) in journal.entries.iter().enumerate() {
+      if !staged[index] {
+        continue;
+      }
+
+      let destination = Self::free_vpk_destination(addons_path, &entry.old_name);
+      let from = addons_path.join(&entry.tmp_name);
+      let to = addons_path.join(&destination);
+
+      if let Err(e) = fs_retry::retry_file_operation("reorder recovery", &entry.tmp_name, || {
+        fs::rename(&from, &to)
+      }) {
+        return Err(fs_retry::map_file_lock_error(
+          "reorder recovery",
+          &entry.tmp_name,
+          e,
+        ));
+      }
+
+      log::info!(
+        "Recovered interrupted reorder for mod {}: {} -> {destination}",
+        entry.mod_id,
+        entry.tmp_name
+      );
+      resolved_names[index] = destination.clone();
+      restored_vpks.push(destination);
+    }
+
+    Ok(RecoveredReorder {
+      resolved_names,
+      restored_vpks,
+    })
+  }
+
+  /// Restores VPKs stranded in the pre-journal `temp_reorder/` staging directory.
+  pub fn recover_legacy_reorder_dir(&self, addons_path: &Path) -> Result<Vec<String>, Error> {
+    let legacy_dir = addons_path.join(LEGACY_REORDER_DIR);
+    if !legacy_dir.is_dir() {
+      return Ok(Vec::new());
+    }
+
+    let mut restored = Vec::new();
+    for entry in fs::read_dir(&legacy_dir)? {
+      let path = entry?.path();
+      if !path.is_file() || path.extension().is_none_or(|ext| ext != "vpk") {
+        continue;
+      }
+
+      let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+        continue;
+      };
+
+      let destination = Self::free_vpk_destination(addons_path, filename);
+      let to = addons_path.join(&destination);
+
+      if let Err(e) = fs_retry::retry_file_operation("legacy reorder recovery", filename, || {
+        fs::rename(&path, &to)
+      }) {
+        return Err(fs_retry::map_file_lock_error(
+          "legacy reorder recovery",
+          filename,
+          e,
+        ));
+      }
+
+      log::info!("Restored stranded VPK from {LEGACY_REORDER_DIR}: {filename} -> {destination}");
+      restored.push(destination);
+    }
+
+    // Whatever is left is not ours, so the directory stays for the user to see.
+    if fs::read_dir(&legacy_dir)?.next().is_none() {
+      fs::remove_dir(&legacy_dir)?;
+    }
+
+    Ok(restored)
+  }
+
+  /// `fs::rename` replaces an existing destination on both Unix and Windows, so
+  /// recovery must never restore onto a name another file already occupies.
+  fn free_vpk_destination(addons_path: &Path, preferred: &str) -> String {
+    if !addons_path.join(preferred).exists() {
+      return preferred.to_string();
+    }
+
+    let mut number = 1u32;
+    loop {
+      let candidate = format!("pak{number:02}_dir.vpk");
+      if !addons_path.join(&candidate).exists() {
+        return candidate;
+      }
+      number += 1;
+    }
   }
 
   /// A completed rollback leaves nothing to recover; an incomplete one keeps the

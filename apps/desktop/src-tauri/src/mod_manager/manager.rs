@@ -22,6 +22,13 @@ use tauri::Manager;
 
 const UNORDERED_FALLBACK_ORDER: u32 = u32::MAX;
 
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderRecoveryReport {
+  pub restored_vpks: Vec<String>,
+  pub manifest_updated: bool,
+}
+
 pub struct ModManager {
   steam_manager: SteamManager,
   process_manager: GameProcessManager,
@@ -648,6 +655,84 @@ impl ModManager {
     Ok(())
   }
 
+  /// Finish an interrupted reorder: put stranded VPKs back on real names and
+  /// make the manifest describe where they actually landed. Cheap and idempotent
+  /// when there is nothing to recover, so it can run on every startup.
+  pub fn recover_pending_reorder(
+    &mut self,
+    profile_folder: Option<String>,
+  ) -> Result<ReorderRecoveryReport, Error> {
+    let addons_path = self.get_addons_path(profile_folder.as_deref())?;
+    let mut report = ReorderRecoveryReport::default();
+
+    if !addons_path.exists() {
+      return Ok(report);
+    }
+
+    report.restored_vpks = self.vpk_manager.recover_legacy_reorder_dir(&addons_path)?;
+
+    if !ReorderJournal::exists(&addons_path) && report.restored_vpks.is_empty() {
+      return Ok(report);
+    }
+
+    let journal = ReorderJournal::load(&addons_path)?;
+    let recovered = match &journal {
+      Some(journal) => Some(
+        self
+          .vpk_manager
+          .recover_reorder_journal(&addons_path, journal)?,
+      ),
+      None => None,
+    };
+
+    let mut manifest = ProfileVpkManifest::load(&addons_path)?;
+    let mut manifest_changed = false;
+
+    if let (Some(journal), Some(recovered)) = (&journal, &recovered)
+      && !recovered.resolved_names.is_empty()
+    {
+      let mut placements: HashMap<&str, Vec<String>> = HashMap::new();
+      for (entry, placement) in journal.entries.iter().zip(&recovered.resolved_names) {
+        placements
+          .entry(entry.mod_id.as_str())
+          .or_default()
+          .push(placement.clone());
+      }
+
+      for (mod_id, placement) in placements {
+        if let Some(entry) = manifest.mods.get_mut(mod_id)
+          && entry.current_vpks != placement
+        {
+          entry.current_vpks = placement;
+          manifest_changed = true;
+        }
+      }
+
+      report
+        .restored_vpks
+        .extend(recovered.restored_vpks.iter().cloned());
+    }
+
+    for entry in manifest.mods.values_mut() {
+      manifest_changed |= Self::reconcile_manifest_entry_for_reorder(&addons_path, entry, &[]);
+    }
+
+    if manifest_changed {
+      manifest.save(&addons_path)?;
+    }
+    ReorderJournal::remove(&addons_path)?;
+
+    if !report.restored_vpks.is_empty() {
+      log::info!(
+        "Recovered {} stranded VPK file(s) for profile {profile_folder:?}",
+        report.restored_vpks.len()
+      );
+    }
+
+    report.manifest_updated = manifest_changed;
+    Ok(report)
+  }
+
   /// Reorder mods based on their remote IDs and current VPK files
   pub fn reorder_mods_by_remote_id(
     &mut self,
@@ -1179,6 +1264,7 @@ fn dir_size(path: &std::path::Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
+  use crate::mod_manager::reorder_journal::ReorderJournalEntry;
   use crate::mod_manager::vpk_manifest::ProfileVpkManifestEntry;
 
   use super::*;
@@ -1442,6 +1528,235 @@ mod tests {
     assert!(saved.mods["123"].current_vpks.is_empty());
     assert!(addons_path.join("123_disabled.vpk").exists());
     assert!(addons_path.join("pak01_dir.vpk").exists());
+  }
+
+  fn journal_entry(mod_id: &str, old: &str, tmp: &str, new: &str) -> ReorderJournalEntry {
+    ReorderJournalEntry {
+      mod_id: mod_id.to_string(),
+      old_name: old.to_string(),
+      tmp_name: tmp.to_string(),
+      final_name: new.to_string(),
+    }
+  }
+
+  #[test]
+  fn recovery_is_a_no_op_without_a_journal_or_legacy_directory() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    let mut manager = test_manager(game.path());
+
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert!(report.restored_vpks.is_empty());
+    assert!(!report.manifest_updated);
+    assert!(!addons_path.join(".dmm.json").exists());
+  }
+
+  #[test]
+  fn recovery_rolls_staged_files_back_when_staging_was_interrupted() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    // Staging renamed the first file and crashed before the second.
+    write_vpk(&addons_path, "dmm_reorder_second_0.vpk.tmp");
+    write_vpk(&addons_path, "pak01_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "second",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["second.vpk".to_string()],
+      Some(1),
+    );
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    ReorderJournal::new(vec![
+      journal_entry(
+        "second",
+        "pak02_dir.vpk",
+        "dmm_reorder_second_0.vpk.tmp",
+        "pak01_dir.vpk",
+      ),
+      journal_entry(
+        "first",
+        "pak01_dir.vpk",
+        "dmm_reorder_first_1.vpk.tmp",
+        "pak02_dir.vpk",
+      ),
+    ])
+    .save(&addons_path)
+    .unwrap();
+
+    let mut manager = test_manager(game.path());
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert_eq!(report.restored_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert!(addons_path.join("pak01_dir.vpk").is_file());
+    assert!(addons_path.join("pak02_dir.vpk").is_file());
+    assert!(!ReorderJournal::exists(&addons_path));
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(
+      saved.mods["second"].current_vpks,
+      vec!["pak02_dir.vpk".to_string()]
+    );
+    assert_eq!(
+      saved.mods["first"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+  }
+
+  #[test]
+  fn recovery_does_not_clobber_a_promoted_file_sitting_on_an_old_name() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    // Promotion moved "first" onto pak02 and crashed before promoting "second",
+    // so "second" can no longer roll back onto its own old name.
+    fs::write(addons_path.join("pak02_dir.vpk"), b"first mod").unwrap();
+    fs::write(
+      addons_path.join("dmm_reorder_second_1.vpk.tmp"),
+      b"second mod",
+    )
+    .unwrap();
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "first",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["first.vpk".to_string()],
+      Some(0),
+    );
+    manifest.mark_enabled(
+      "second",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["second.vpk".to_string()],
+      Some(1),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    ReorderJournal::new(vec![
+      journal_entry(
+        "first",
+        "pak01_dir.vpk",
+        "dmm_reorder_first_0.vpk.tmp",
+        "pak02_dir.vpk",
+      ),
+      journal_entry(
+        "second",
+        "pak02_dir.vpk",
+        "dmm_reorder_second_1.vpk.tmp",
+        "pak01_dir.vpk",
+      ),
+    ])
+    .save(&addons_path)
+    .unwrap();
+
+    let mut manager = test_manager(game.path());
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert_eq!(report.restored_vpks, vec!["pak01_dir.vpk".to_string()]);
+    assert_eq!(
+      fs::read(addons_path.join("pak02_dir.vpk")).unwrap(),
+      b"first mod"
+    );
+    assert_eq!(
+      fs::read(addons_path.join("pak01_dir.vpk")).unwrap(),
+      b"second mod"
+    );
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(
+      saved.mods["first"].current_vpks,
+      vec!["pak02_dir.vpk".to_string()]
+    );
+    assert_eq!(
+      saved.mods["second"].current_vpks,
+      vec!["pak01_dir.vpk".to_string()]
+    );
+    assert!(saved.mods["first"].enabled);
+    assert!(saved.mods["second"].enabled);
+  }
+
+  #[test]
+  fn recovery_restores_legacy_temp_reorder_without_overwriting_live_vpks() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"live").unwrap();
+
+    let legacy_dir = addons_path.join("temp_reorder");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("pak01_dir.vpk"), b"stranded").unwrap();
+    fs::write(legacy_dir.join("notes.txt"), b"not a vpk").unwrap();
+
+    let mut manager = test_manager(game.path());
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert_eq!(report.restored_vpks, vec!["pak02_dir.vpk".to_string()]);
+    assert_eq!(
+      fs::read(addons_path.join("pak01_dir.vpk")).unwrap(),
+      b"live"
+    );
+    assert_eq!(
+      fs::read(addons_path.join("pak02_dir.vpk")).unwrap(),
+      b"stranded"
+    );
+    // Left behind because a file we do not own is still inside it.
+    assert!(legacy_dir.join("notes.txt").is_file());
+  }
+
+  #[test]
+  fn recovery_removes_the_legacy_directory_once_it_is_empty() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    let legacy_dir = addons_path.join("temp_reorder");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    write_vpk(&legacy_dir, "pak03_dir.vpk");
+
+    let mut manager = test_manager(game.path());
+    let report = manager.recover_pending_reorder(None).unwrap();
+
+    assert_eq!(report.restored_vpks, vec!["pak03_dir.vpk".to_string()]);
+    assert!(!legacy_dir.exists());
+  }
+
+  #[test]
+  fn reorder_keeps_the_journal_until_the_manifest_save_succeeds() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "123",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["mod.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    let mapping = vec![("123".to_string(), vec!["pak01_dir.vpk".to_string()])];
+    manager
+      .vpk_manager
+      .reorder_vpks(&mapping, &addons_path)
+      .unwrap();
+
+    assert!(ReorderJournal::exists(&addons_path));
+
+    manager
+      .reorder_mods_by_remote_id(
+        vec![("123".to_string(), vec!["pak01_dir.vpk".to_string()], 0)],
+        None,
+      )
+      .unwrap();
+
+    assert!(!ReorderJournal::exists(&addons_path));
   }
 
   #[test]

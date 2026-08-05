@@ -80,9 +80,38 @@ export const AppProvider = ({ children, ...props }: AppProviderProps) => {
       }
     };
 
+    // Passive recovery hooks never fire on a normal boot, so this is the only
+    // guaranteed chance to finish a reorder that was interrupted last session.
+    const recoverPendingReorder = async () => {
+      const activeProfile = usePersistedStore.getState().getActiveProfile();
+      try {
+        await invoke("recover_pending_reorder", {
+          profileFolder: activeProfile?.folderName ?? null,
+        });
+      } catch (error) {
+        logger
+          .withError(error)
+          .warn("Failed to recover interrupted mod reorder");
+      }
+    };
+
+    const syncActiveProfileMods = async () => {
+      const { activeProfileId, syncProfileEnabledMods } =
+        usePersistedStore.getState();
+      try {
+        await syncProfileEnabledMods(activeProfileId);
+      } catch (error) {
+        logger
+          .withError(error)
+          .warn("Failed to sync profile mods on bootstrap");
+      }
+    };
+
     Promise.all([resolveGamePath(), resolveSteamPath()])
       .then(cleanupStaleServerGameinfo)
+      .then(recoverPendingReorder)
       .then(() => usePersistedStore.getState().restoreModsFromManifest())
+      .then(syncActiveProfileMods)
       .catch((error) => {
         logger.withError(error).debug("App bootstrap initialization skipped");
       });
