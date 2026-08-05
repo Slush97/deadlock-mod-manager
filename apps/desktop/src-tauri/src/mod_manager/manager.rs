@@ -15,7 +15,7 @@ use crate::mod_manager::{
 };
 use log;
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   path::{Component, Path, PathBuf},
 };
 use tauri::Manager;
@@ -189,8 +189,10 @@ impl ModManager {
     entry: &mut ProfileVpkManifestEntry,
     fallback_vpks: &[String],
   ) -> bool {
+    // Reordering only renumbers what is already enabled, so a disabled entry
+    // keeps its recorded state instead of being revived by a stale caller list.
+    let fallback_vpks: &[String] = if entry.enabled { fallback_vpks } else { &[] };
     let resolved_vpks = Self::resolve_reorder_vpks(addons_path, &entry.current_vpks, fallback_vpks);
-    let can_enable_from_fallback = !fallback_vpks.is_empty();
     let mut changed = false;
 
     if entry.current_vpks != resolved_vpks {
@@ -203,19 +205,57 @@ impl ModManager {
         entry.enabled = false;
         changed = true;
       }
-    } else if entry.enabled || can_enable_from_fallback {
-      if !entry.enabled {
-        entry.enabled = true;
-        changed = true;
-      }
-
-      if !entry.disabled_vpks.is_empty() {
-        entry.disabled_vpks.clear();
-        changed = true;
-      }
+    } else if entry.enabled && !entry.disabled_vpks.is_empty() {
+      entry.disabled_vpks.clear();
+      changed = true;
     }
 
     changed
+  }
+
+  fn lowest_enabled_vpk_number(entry: &ProfileVpkManifestEntry) -> u32 {
+    Self::vpk_filenames(&entry.current_vpks)
+      .iter()
+      .filter_map(|vpk| VpkManager::enabled_vpk_number(vpk))
+      .min()
+      .unwrap_or(UNORDERED_FALLBACK_ORDER)
+  }
+
+  /// Every enabled manifest entry takes part in a reorder. `preferred_ids` only
+  /// decides relative order for the mods it names; the rest are appended in
+  /// their current on-disk order so their manifest order stops lying.
+  fn ordered_reorder_mod_ids(
+    manifest: &ProfileVpkManifest,
+    preferred_ids: &[String],
+  ) -> Vec<String> {
+    let is_reorderable = |mod_id: &String| {
+      manifest
+        .mods
+        .get(mod_id)
+        .is_some_and(|entry| entry.enabled && !entry.current_vpks.is_empty())
+    };
+
+    let mut ordered: Vec<String> = Vec::new();
+    for mod_id in preferred_ids {
+      if is_reorderable(mod_id) && !ordered.contains(mod_id) {
+        ordered.push(mod_id.clone());
+      }
+    }
+
+    let mut remaining: Vec<(&String, u32)> = manifest
+      .mods
+      .iter()
+      .filter(|(mod_id, entry)| {
+        entry.enabled && !entry.current_vpks.is_empty() && !ordered.contains(mod_id)
+      })
+      .map(|(mod_id, entry)| (mod_id, Self::lowest_enabled_vpk_number(entry)))
+      .collect();
+    remaining.sort_by(|(a_id, a_number), (b_id, b_number)| {
+      a_number.cmp(b_number).then_with(|| a_id.cmp(b_id))
+    });
+
+    ordered.extend(remaining.into_iter().map(|(mod_id, _)| mod_id.clone()));
+    ordered
   }
 
   pub fn stop_game(&mut self) -> Result<(), Error> {
@@ -622,39 +662,48 @@ impl ModManager {
       profile_folder
     );
 
-    // Log the input data for debugging
-    for (remote_id, vpks, order) in &mod_order_data {
-      log::info!("Input: mod {remote_id} has order {order} with VPKs: {vpks:?}");
-    }
-
     // Sort by order
     let mut sorted_data = mod_order_data;
     sorted_data.sort_by_key(|(_, _, order)| *order);
 
-    let mut manifest = ProfileVpkManifest::load(&addons_path)?;
+    let requested_fallbacks: HashMap<String, Vec<String>> = sorted_data
+      .iter()
+      .map(|(remote_id, vpk_files, _)| (remote_id.clone(), Self::vpk_filenames(vpk_files)))
+      .collect();
+    let requested_ids: Vec<String> = sorted_data
+      .into_iter()
+      .map(|(remote_id, _, _)| remote_id)
+      .collect();
 
-    // Log the sorted data
-    log::info!("Sorted order:");
-    for (i, (remote_id, vpks, order)) in sorted_data.iter().enumerate() {
-      log::info!("Position {i}: mod {remote_id} (order {order}) with VPKs: {vpks:?}");
+    let mut manifest = ProfileVpkManifest::load(&addons_path)?;
+    let mut manifest_changed = false;
+    for (mod_id, entry) in &mut manifest.mods {
+      let fallback_vpks = requested_fallbacks
+        .get(mod_id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+      manifest_changed |=
+        Self::reconcile_manifest_entry_for_reorder(&addons_path, entry, fallback_vpks);
     }
 
-    let mut mod_vpk_mapping = Vec::new();
-    let mut manifest_changed = false;
-    for (remote_id, vpk_files, order) in sorted_data {
-      let vpk_files = Self::vpk_filenames(&vpk_files);
-      let entry = manifest.mods.entry(remote_id.clone()).or_default();
+    let ordered_ids = Self::ordered_reorder_mod_ids(&manifest, &requested_ids);
+    let mut mod_vpk_mapping = Vec::with_capacity(ordered_ids.len());
+    for (index, mod_id) in ordered_ids.iter().enumerate() {
+      let Some(entry) = manifest.mods.get_mut(mod_id) else {
+        continue;
+      };
+
+      let order = index as u32;
       if entry.order != Some(order) {
         entry.order = Some(order);
         manifest_changed = true;
       }
 
-      manifest_changed |=
-        Self::reconcile_manifest_entry_for_reorder(&addons_path, entry, &vpk_files);
-
-      if entry.enabled && !entry.current_vpks.is_empty() {
-        mod_vpk_mapping.push((remote_id, entry.current_vpks.clone()));
-      }
+      log::info!(
+        "Position {index}: mod {mod_id} with VPKs: {:?}",
+        entry.current_vpks
+      );
+      mod_vpk_mapping.push((mod_id.clone(), entry.current_vpks.clone()));
     }
 
     if mod_vpk_mapping.is_empty() {
@@ -672,7 +721,6 @@ impl ModManager {
 
     for (remote_id, new_vpks) in &updated_mappings {
       if let Some(entry) = manifest.mods.get_mut(remote_id) {
-        entry.enabled = true;
         entry.current_vpks = new_vpks.clone();
         entry.disabled_vpks.clear();
       }
@@ -1172,6 +1220,12 @@ mod tests {
     game
   }
 
+  fn addons_dir(game: &tempfile::TempDir) -> PathBuf {
+    let addons_path = game.path().join("game").join("citadel").join("addons");
+    fs::create_dir_all(&addons_path).unwrap();
+    addons_path
+  }
+
   fn downloaded_mod(mods_store: &std::path::Path, mod_id: &str) -> PathBuf {
     let mod_dir = mods_store.join(mod_id);
     fs::create_dir_all(&mod_dir).unwrap();
@@ -1254,6 +1308,140 @@ mod tests {
     assert!(!changed);
     assert!(!entry.enabled);
     assert_eq!(entry.current_vpks, vec!["pak01_dir.vpk".to_string()]);
+  }
+
+  #[test]
+  fn reorder_manifest_reconciliation_does_not_enable_disabled_entries_from_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    write_vpk(temp.path(), "pak01_dir.vpk");
+    let mut entry = ProfileVpkManifestEntry {
+      enabled: false,
+      disabled_vpks: vec!["123_disabled.vpk".to_string()],
+      ..Default::default()
+    };
+
+    let changed = ModManager::reconcile_manifest_entry_for_reorder(
+      temp.path(),
+      &mut entry,
+      &["pak01_dir.vpk".to_string()],
+    );
+
+    assert!(!changed);
+    assert!(!entry.enabled);
+    assert!(entry.current_vpks.is_empty());
+    assert_eq!(entry.disabled_vpks, vec!["123_disabled.vpk".to_string()]);
+  }
+
+  #[test]
+  fn reorder_by_remote_id_includes_enabled_manifest_mods_the_caller_omits() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    write_vpk(&addons_path, "pak02_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "named",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["named.vpk".to_string()],
+      Some(1),
+    );
+    manifest.mark_enabled(
+      "omitted",
+      vec!["pak01_dir.vpk".to_string()],
+      vec!["omitted.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    let updated = manager
+      .reorder_mods_by_remote_id(
+        vec![("named".to_string(), vec!["pak02_dir.vpk".to_string()], 0)],
+        None,
+      )
+      .unwrap();
+
+    assert_eq!(
+      updated,
+      vec![
+        ("named".to_string(), vec!["pak01_dir.vpk".to_string()]),
+        ("omitted".to_string(), vec!["pak02_dir.vpk".to_string()]),
+      ]
+    );
+
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert_eq!(saved.mods["named"].order, Some(0));
+    assert_eq!(saved.mods["omitted"].order, Some(1));
+    assert_eq!(
+      saved.mods["omitted"].current_vpks,
+      vec!["pak02_dir.vpk".to_string()]
+    );
+  }
+
+  #[test]
+  fn reorder_by_remote_id_preserves_unmanaged_vpks_and_skips_their_numbers() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    fs::write(addons_path.join("pak01_dir.vpk"), b"user placed").unwrap();
+    write_vpk(&addons_path, "pak02_dir.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_enabled(
+      "managed",
+      vec!["pak02_dir.vpk".to_string()],
+      vec!["managed.vpk".to_string()],
+      Some(0),
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    let updated = manager
+      .reorder_mods_by_remote_id(
+        vec![("managed".to_string(), vec!["pak02_dir.vpk".to_string()], 0)],
+        None,
+      )
+      .unwrap();
+
+    assert_eq!(
+      updated,
+      vec![("managed".to_string(), vec!["pak02_dir.vpk".to_string()])]
+    );
+    assert_eq!(
+      fs::read(addons_path.join("pak01_dir.vpk")).unwrap(),
+      b"user placed"
+    );
+  }
+
+  #[test]
+  fn reorder_by_remote_id_never_enables_a_disabled_manifest_entry() {
+    let game = game_dir();
+    let addons_path = addons_dir(&game);
+    write_vpk(&addons_path, "pak01_dir.vpk");
+    write_vpk(&addons_path, "123_disabled.vpk");
+
+    let mut manifest = ProfileVpkManifest::default();
+    manifest.mark_disabled(
+      "123",
+      vec!["123_disabled.vpk".to_string()],
+      vec!["disabled.vpk".to_string()],
+    );
+    manifest.save(&addons_path).unwrap();
+
+    let mut manager = test_manager(game.path());
+    let updated = manager
+      .reorder_mods_by_remote_id(
+        vec![("123".to_string(), vec!["pak01_dir.vpk".to_string()], 0)],
+        None,
+      )
+      .unwrap();
+
+    assert!(updated.is_empty());
+    let saved = ProfileVpkManifest::load(&addons_path).unwrap();
+    assert!(!saved.mods["123"].enabled);
+    assert!(saved.mods["123"].current_vpks.is_empty());
+    assert!(addons_path.join("123_disabled.vpk").exists());
+    assert!(addons_path.join("pak01_dir.vpk").exists());
   }
 
   #[test]
