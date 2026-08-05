@@ -127,7 +127,6 @@ export const ModOrderingDialog = ({
     getOrderedMods,
     reorderMods,
     updateModVpksAfterReorder,
-    migrateLegacyMods,
     getActiveProfile,
   } = usePersistedStore();
   const [orderedMods, setOrderedMods] = useState<LocalMod[]>([]);
@@ -143,7 +142,6 @@ export const ModOrderingDialog = ({
 
   useEffect(() => {
     if (open) {
-      migrateLegacyMods();
       setOrderedMods(getOrderedMods());
       setReorderStartTime(Date.now());
     }

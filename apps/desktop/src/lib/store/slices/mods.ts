@@ -70,12 +70,9 @@ export type ModsState = {
   setAnalysisResult: (result: AnalyzeAddonsResult | null) => void;
   setAnalysisDialogOpen: (open: boolean) => void;
   clearAnalysisDialog: () => void;
-  setModOrder: (remoteId: string, order: number) => void;
   reorderMods: (orderedRemoteIds: string[]) => void;
   updateModVpksAfterReorder: (vpkMappings: Array<[string, string[]]>) => void;
   getOrderedMods: () => LocalMod[];
-  getNextInstallOrder: () => number;
-  migrateLegacyMods: () => void;
   setDetectedHero: (
     remoteId: string,
     hero: string | null,
@@ -489,16 +486,6 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
   clearAnalysisDialog: () =>
     set({ analysisResult: null, analysisDialogOpen: false }),
 
-  setModOrder: (remoteId: string, order: number) =>
-    set((state) => {
-      const updateMods = (mods: LocalMod[]) =>
-        mods.map((mod) =>
-          mod.remoteId === remoteId ? { ...mod, installOrder: order } : mod,
-        );
-
-      return applyToModsAndActiveProfile(state, updateMods);
-    }),
-
   // The result is always a dense 0..n-1 over the installed mods and nothing
   // else: an order on a mod with no files on disk indexes a pak number that
   // belongs to somebody else. Installed mods the caller left out follow the
@@ -565,75 +552,6 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
 
   getOrderedMods: () =>
     get().localMods.filter(isInstalledModWithVpks).sort(byLoadOrder),
-
-  getNextInstallOrder: () => {
-    const { localMods } = get();
-    if (localMods.length === 0) return 0;
-
-    const maxOrder = Math.max(
-      ...localMods.map((mod) => mod.installOrder ?? -1),
-    );
-    return maxOrder + 1;
-  },
-
-  migrateLegacyMods: () => {
-    set((state) => {
-      const installedMods = state.localMods.filter(
-        (mod) =>
-          mod.status === ModStatus.Installed &&
-          mod.installedVpks &&
-          mod.installedVpks.length > 0,
-      );
-
-      const needsMigration = installedMods.some(
-        (mod) => mod.installOrder === undefined,
-      );
-
-      if (!needsMigration) {
-        return state;
-      }
-
-      logger
-        .withMetadata({
-          totalMods: state.localMods.length,
-          installedMods: installedMods.length,
-          modsToMigrate: installedMods.filter(
-            (mod) => mod.installOrder === undefined,
-          ).length,
-        })
-        .info("Migrating legacy installed mods without install order");
-
-      const sortedInstalledMods = [...installedMods].sort((a, b) => {
-        const dateA = a.downloadedAt ? new Date(a.downloadedAt).getTime() : 0;
-        const dateB = b.downloadedAt ? new Date(b.downloadedAt).getTime() : 0;
-        return dateA - dateB;
-      });
-
-      const modOrderUpdates = new Map<string, number>();
-      sortedInstalledMods.forEach((mod, index) => {
-        if (mod.installOrder === undefined) {
-          modOrderUpdates.set(mod.remoteId, index);
-        }
-      });
-
-      const migratedMods = state.localMods.map((mod) => {
-        const newOrder = modOrderUpdates.get(mod.remoteId);
-        return {
-          ...mod,
-          installOrder: newOrder !== undefined ? newOrder : mod.installOrder,
-        };
-      });
-
-      logger
-        .withMetadata({ migratedInstalledMods: modOrderUpdates.size })
-        .info("Legacy mod migration completed");
-
-      return {
-        ...state,
-        localMods: migratedMods,
-      };
-    });
-  },
 
   setDetectedHero: (
     remoteId: string,

@@ -411,13 +411,6 @@ describe("dual writes to the active profile", () => {
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
   });
 
-  it("setModOrder mirrors into the active profile", () => {
-    usePersistedStore.getState().setModOrder("2", 7);
-
-    expect(activeProfileMods()[1].installOrder).toBe(7);
-    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
-  });
-
   it("reorderMods mirrors into the active profile", () => {
     seed([
       makeMod("1", {
