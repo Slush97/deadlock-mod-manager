@@ -37,6 +37,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAnalyticsContext } from "@/contexts/analytics-context";
+import { reconcileOrderedMods } from "@/lib/mods/ordered-mod-reconciliation";
 import { usePersistedStore } from "@/lib/store";
 import type { LocalMod } from "@/types/mods";
 
@@ -128,6 +129,7 @@ export const ModOrderingDialog = ({
     reorderMods,
     updateModVpksAfterReorder,
     getActiveProfile,
+    localMods,
   } = usePersistedStore();
   const [orderedMods, setOrderedMods] = useState<LocalMod[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -146,6 +148,19 @@ export const ModOrderingDialog = ({
       setReorderStartTime(Date.now());
     }
   }, [open]);
+
+  // A download finishing or another view deleting a mod moves the library out
+  // from under an open dialog, and saving a list that no longer describes what
+  // is installed reorders the wrong files. Reconciling by id folds those
+  // changes in without throwing away a drag already in progress.
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    setOrderedMods((current) =>
+      reconcileOrderedMods(current, getOrderedMods()),
+    );
+  }, [localMods]);
 
   const handleOpenChange = (isOpen: boolean) => {
     setOpen(isOpen);
@@ -189,10 +204,17 @@ export const ModOrderingDialog = ({
         { modOrderData, profileFolder },
       );
 
-      // Update the frontend store with the new install order
-      const orderedRemoteIds = orderedMods.map((mod) => mod.remoteId);
-      reorderMods(orderedRemoteIds);
+      // Nothing was renamed, so recording the dialog's order would have the
+      // store describe files that never moved.
+      if (updatedVpkMappings.length === 0) {
+        toast.error(t("modOrdering.orderNotApplied"));
+        return;
+      }
 
+      // The backend also renumbers enabled mods the dialog never listed and
+      // answers with the sequence it settled on; that, not the dialog's list,
+      // is what the store has to record.
+      reorderMods(updatedVpkMappings.map(([remoteId]) => remoteId));
       updateModVpksAfterReorder(updatedVpkMappings);
 
       const durationSeconds = reorderStartTime
@@ -200,7 +222,7 @@ export const ModOrderingDialog = ({
         : 0;
 
       analytics.trackModsReordered({
-        mod_count: orderedMods.length,
+        mod_count: updatedVpkMappings.length,
         reorder_method: "drag_drop",
         duration_seconds: durationSeconds,
       });

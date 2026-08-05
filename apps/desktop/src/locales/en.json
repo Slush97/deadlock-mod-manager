@@ -278,6 +278,7 @@
     "noMods": "No installed mods to order",
     "orderSaved": "Mod order saved successfully",
     "orderSaveFailed": "Failed to save mod order",
+    "orderNotApplied": "No mod files were reordered, so the new order was not saved",
     "manageOrder": "Change Mods Order",
     "vpkCount": "{{count}} VPK(s)"
   },
