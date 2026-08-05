@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { LocalMod } from "@/types/mods";
 
 const noop = () => undefined;
@@ -26,16 +26,45 @@ let invokeImpl: (
 ) => Promise<unknown> = async () => undefined;
 const invokeCalls: { name: string; args: InvokeArgs }[] = [];
 
+const cancelledDownloads: string[] = [];
+let cancelDownloadImpl: (modId: string) => Promise<void> = async () =>
+  undefined;
+
 mock.module("@/lib/logger", createLoggerMockExports);
+mock.module(
+  new URL("../logger.ts", import.meta.url).href,
+  createLoggerMockExports,
+);
 mock.module("@tauri-apps/api/core", () => ({
   invoke: (name: string, args: InvokeArgs) => {
     invokeCalls.push({ name, args });
     return invokeImpl(name, args);
   },
+  transformCallback: () => 0,
 }));
+mock.module("@deadlock-mods/ui/components/sonner", () => ({
+  toast: { success: noop, error: noop, warning: noop, info: noop },
+}));
+mock.module("@tauri-apps/plugin-store", () => ({ getStore: async () => null }));
+mock.module("@tauri-apps/plugin-log", () => ({
+  debug: noop,
+  error: noop,
+  info: noop,
+  trace: noop,
+  warn: noop,
+}));
+mock.module("@/lib/api-client", () => ({
+  BASE_URL: "http://test.local",
+  getMod: async () => null,
+  getGameBananaFileservers: async () => [],
+}));
+mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
 
 const { ModStatus } = await import("@/types/mods");
+const { downloadManager } = await import("@/lib/download/manager");
 const { isPurgeComplete, purgeMod, purgeMods } = await import("./purge");
+
+const realCancelDownload = downloadManager.cancelDownload.bind(downloadManager);
 
 const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
   ({
@@ -57,7 +86,17 @@ const completeReport = () => ({
 
 beforeEach(() => {
   invokeCalls.length = 0;
+  cancelledDownloads.length = 0;
   invokeImpl = async () => completeReport();
+  cancelDownloadImpl = async () => undefined;
+  downloadManager.cancelDownload = async (modId: string) => {
+    cancelledDownloads.push(modId);
+    await cancelDownloadImpl(modId);
+  };
+});
+
+afterEach(() => {
+  downloadManager.cancelDownload = realCancelDownload;
 });
 
 describe("isPurgeComplete", () => {
@@ -101,6 +140,28 @@ describe("purgeMod", () => {
         },
       },
     ]);
+    expect(cancelledDownloads).toEqual([]);
+  });
+
+  it("cancels an in-flight download before deleting its files", async () => {
+    await purgeMod(makeMod("7", { status: ModStatus.Downloading }), null);
+
+    expect(cancelledDownloads).toEqual(["7"]);
+    expect(invokeCalls.map((call) => call.name)).toEqual(["purge_mod"]);
+  });
+
+  it("still purges when the download is already past cancelling", async () => {
+    cancelDownloadImpl = async () => {
+      throw new Error("No active download found");
+    };
+
+    const report = await purgeMod(
+      makeMod("8", { status: ModStatus.Extracting }),
+      null,
+    );
+
+    expect(cancelledDownloads).toEqual(["8"]);
+    expect(report.manifestCleaned).toBe(true);
   });
 });
 

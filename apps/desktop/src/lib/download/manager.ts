@@ -62,6 +62,14 @@ interface DownloadResumedEvent {
   modId: string;
 }
 
+/**
+ * A mod deleted mid-download is gone from the store before its last events
+ * arrive; acting on them would resurrect progress, status and file-tree state
+ * for a mod the user no longer has.
+ */
+const isKnownMod = (modId: string) =>
+  usePersistedStore.getState().localMods.some((mod) => mod.remoteId === modId);
+
 class DownloadManager {
   private pendingDownloads: Map<string, DownloadableMod> = new Map();
   private unlistenFns: UnlistenFn[] = [];
@@ -91,7 +99,7 @@ class DownloadManager {
       "download-progress",
       (event) => {
         const mod = this.pendingDownloads.get(event.payload.modId);
-        if (mod) {
+        if (mod && isKnownMod(event.payload.modId)) {
           const progress: Progress = {
             progress: event.payload.progress,
             progressTotal: event.payload.progressTotal,
@@ -108,6 +116,10 @@ class DownloadManager {
       (event) => {
         const mod = this.pendingDownloads.get(event.payload.modId);
         if (mod) {
+          this.pendingDownloads.delete(event.payload.modId);
+          if (!isKnownMod(event.payload.modId)) {
+            return;
+          }
           logger
             .withMetadata({
               mod: event.payload.modId,
@@ -115,7 +127,6 @@ class DownloadManager {
             })
             .info("Download complete");
           mod.onComplete(event.payload.path);
-          this.pendingDownloads.delete(event.payload.modId);
         }
       },
     );
@@ -138,6 +149,9 @@ class DownloadManager {
     const unlistenExtracting = await listen<DownloadExtractingEvent>(
       "download-extracting",
       (event) => {
+        if (!isKnownMod(event.payload.modId)) {
+          return;
+        }
         logger
           .withMetadata({ mod: event.payload.modId })
           .info("Extracting archive for mod");
@@ -151,7 +165,7 @@ class DownloadManager {
       "download-file-tree",
       (event) => {
         const mod = this.pendingDownloads.get(event.payload.modId);
-        if (mod) {
+        if (mod && isKnownMod(event.payload.modId)) {
           logger
             .withMetadata({
               mod: event.payload.modId,
@@ -351,9 +365,12 @@ class DownloadManager {
   }
 
   async cancelDownload(modId: string) {
+    // The queue entry goes either way: a cancel that fails only means the
+    // backend already forgot the download, and a stale entry would keep feeding
+    // its events to handlers.
+    this.pendingDownloads.delete(modId);
     try {
       await invoke("cancel_download", { modId });
-      this.pendingDownloads.delete(modId);
       logger.withMetadata({ mod: modId }).info("Download cancelled");
     } catch (error) {
       logger.withError(error).error("Failed to cancel download");

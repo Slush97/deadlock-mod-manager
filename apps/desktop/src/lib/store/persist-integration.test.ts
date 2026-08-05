@@ -39,6 +39,7 @@ mock.module(
 mock.module("@/lib/api-client", () => ({
   BASE_URL: "http://test.local",
   getMod: async () => null,
+  getGameBananaFileservers: async () => [],
 }));
 
 // Stub Tauri IPC. The store imports through to slices that import @tauri-apps/api/core.

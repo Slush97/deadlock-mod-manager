@@ -37,6 +37,7 @@ mock.module("@tauri-apps/plugin-log", () => ({
 mock.module("@/lib/api-client", () => ({
   BASE_URL: "http://test.local",
   getMod: async () => null,
+  getGameBananaFileservers: async () => [],
 }));
 mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
 

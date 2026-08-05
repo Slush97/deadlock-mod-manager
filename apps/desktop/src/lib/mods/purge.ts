@@ -1,8 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
+import { downloadManager } from "@/lib/download/manager";
 import { createLogger } from "@/lib/logger";
-import type { LocalMod } from "@/types/mods";
+import { type LocalMod, ModStatus } from "@/types/mods";
 
 const logger = createLogger("purge");
+
+const IN_FLIGHT_STATUSES = new Set<ModStatus>([
+  ModStatus.Downloading,
+  ModStatus.Paused,
+  ModStatus.Extracting,
+]);
 
 export interface PurgeModReport {
   removedVpks: string[];
@@ -23,12 +30,25 @@ export const isPurgeComplete = (report: PurgeModReport): boolean =>
 export const purgeMod = async (
   mod: LocalMod,
   profileFolder: string | null,
-): Promise<PurgeModReport> =>
-  await invoke<PurgeModReport>("purge_mod", {
+): Promise<PurgeModReport> => {
+  // A download still running would write its files back in after the purge, so
+  // it has to stop first. Failing to cancel only means it already finished.
+  if (IN_FLIGHT_STATUSES.has(mod.status)) {
+    try {
+      await downloadManager.cancelDownload(mod.remoteId);
+    } catch (error) {
+      logger
+        .withMetadata({ modId: mod.remoteId, error })
+        .warn("No in-flight download to cancel before purging");
+    }
+  }
+
+  return await invoke<PurgeModReport>("purge_mod", {
     modId: mod.remoteId,
     vpks: mod.installedVpks ?? [],
     profileFolder,
   });
+};
 
 /**
  * Purge a set of mods without one failure abandoning the rest: every purge is

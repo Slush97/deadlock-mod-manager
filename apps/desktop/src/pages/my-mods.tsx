@@ -340,6 +340,7 @@ const GridModCard = ({ mod }: { mod: LocalMod }) => {
             <TooltipTrigger asChild>
               <Button
                 aria-label={t("mods.removeMod")}
+                disabled={deleting}
                 isLoading={deleting}
                 onClick={deleteMod}
                 size='icon'

@@ -354,12 +354,12 @@ impl DownloadManager {
       }
     }
 
-    {
-      let mut active = active_downloads.lock().await;
-      active.remove(&mod_id);
-    }
-
     if !errors.is_empty() {
+      {
+        let mut active = active_downloads.lock().await;
+        active.remove(&mod_id);
+      }
+
       let error_message = errors.join("; ");
       log::error!("Download failed for mod {mod_id}: {error_message}");
 
@@ -385,11 +385,30 @@ impl DownloadManager {
       downloaded_files.len()
     );
 
+    // Extraction stays registered as an active download so a delete issued while
+    // it runs can still reach the cancel token; without it the task would keep
+    // writing files the purge has already removed.
+    {
+      let mut active = active_downloads.lock().await;
+      if let Some(entry) = active.get_mut(&mod_id) {
+        entry.status = "extracting".to_string();
+      }
+    }
+
     // Spawn extraction as a detached task so it doesn't block subsequent downloads
     let task_path = task.target_dir.to_string_lossy().to_string();
     let completion = task.completion.clone();
     tokio::spawn(async move {
-      let result = Self::process_downloaded_files(&task, &downloaded_files, &app_handle).await;
+      let result = tokio::select! {
+        biased;
+        () = cancel_token.cancelled() => Err(Error::DownloadCancelled),
+        result = Self::process_downloaded_files(&task, &downloaded_files, &app_handle) => result,
+      };
+
+      {
+        let mut active = active_downloads.lock().await;
+        active.remove(&mod_id);
+      }
 
       let reply = match result {
         Ok(outcome) => {
