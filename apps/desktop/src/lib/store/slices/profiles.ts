@@ -964,12 +964,14 @@ export const createProfilesSlice: StateCreator<
         })
         .info("Synced profile enabled mods");
 
+      // The profile read at the top of this function predates several awaits,
+      // so spreading it would silently roll back anything written meanwhile.
       set((state) => ({
         localMods: updatedLocalMods,
         profiles: {
           ...state.profiles,
           [profileId]: {
-            ...profile,
+            ...(state.profiles[profileId] ?? profile),
             enabledMods: updatedEnabledMods,
             mods: updatedLocalMods,
           },
@@ -1018,6 +1020,9 @@ export const createProfilesSlice: StateCreator<
 
     const restoredMods: LocalMod[] = [];
     const enabledMods: Record<string, ModProfileEntry> = {};
+    // Only installed mods hold a load order (D-1), so the fallback index counts
+    // the enabled restores rather than every mod the manifest named.
+    let enabledCount = 0;
 
     for (const [modId, entry] of manifestEntries) {
       try {
@@ -1029,15 +1034,14 @@ export const createProfilesSlice: StateCreator<
           ...modDetails,
           status: isEnabled ? ModStatus.Installed : ModStatus.Downloaded,
           installedVpks: isEnabled ? currentVpks : [],
-          installOrder: isEnabled
-            ? (entry.order ?? restoredMods.length)
-            : undefined,
+          installOrder: isEnabled ? (entry.order ?? enabledCount) : undefined,
           downloadedAt: new Date().toISOString(),
         };
 
         restoredMods.push(restoredMod);
 
         if (isEnabled) {
+          enabledCount += 1;
           enabledMods[modId] = {
             remoteId: modId,
             enabled: true,
@@ -1057,17 +1061,20 @@ export const createProfilesSlice: StateCreator<
     }
 
     if (restoredMods.length > 0) {
-      set((state) => ({
-        localMods: restoredMods,
-        profiles: {
-          ...state.profiles,
-          [activeProfileId]: {
-            ...profile,
-            enabledMods: { ...profile.enabledMods, ...enabledMods },
-            mods: restoredMods,
+      set((state) => {
+        const current = state.profiles[activeProfileId] ?? profile;
+        return {
+          localMods: restoredMods,
+          profiles: {
+            ...state.profiles,
+            [activeProfileId]: {
+              ...current,
+              enabledMods: { ...current.enabledMods, ...enabledMods },
+              mods: restoredMods,
+            },
           },
-        },
-      }));
+        };
+      });
 
       logger
         .withMetadata({ restoredCount: restoredMods.length })

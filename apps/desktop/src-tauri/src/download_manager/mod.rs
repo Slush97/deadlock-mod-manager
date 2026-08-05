@@ -405,6 +405,18 @@ impl DownloadManager {
         result = Self::process_downloaded_files(&task, &downloaded_files, &app_handle) => result,
       };
 
+      // Cancelling drops the extraction future at whatever await it was on, so
+      // the half-written tree survives with nothing left to finish it. Deleting
+      // the mod sweeps it, but a cancel from the downloads UI does not.
+      if matches!(result, Err(Error::DownloadCancelled)) {
+        let extracted_dir = task.target_dir.join("extracted");
+        if extracted_dir.exists()
+          && let Err(e) = std::fs::remove_dir_all(&extracted_dir)
+        {
+          log::warn!("Failed to clean up cancelled extraction for mod {mod_id}: {e}");
+        }
+      }
+
       {
         let mut active = active_downloads.lock().await;
         active.remove(&mod_id);

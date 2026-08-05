@@ -6,6 +6,7 @@ import type { ModProfile, ProfileId } from "@/types/profiles";
 const noop = () => undefined;
 
 let invokeImpl: (name: string) => Promise<unknown> = async () => undefined;
+let getModImpl: (remoteId: string) => Promise<unknown> = async () => null;
 
 const createLoggerMockExports = () => {
   const make = (): Record<string, unknown> => {
@@ -40,7 +41,7 @@ mock.module("@tauri-apps/plugin-log", () => ({
 }));
 mock.module("@/lib/api-client", () => ({
   BASE_URL: "http://test.local",
-  getMod: async () => null,
+  getMod: (remoteId: string) => getModImpl(remoteId),
   getGameBananaFileservers: async () => [],
 }));
 mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
@@ -259,5 +260,39 @@ describe("deleteProfile", () => {
 
     expect(deleted).toBe(false);
     expect(defaultMods()).toHaveLength(1);
+  });
+});
+
+describe("restoreModsFromManifest", () => {
+  beforeEach(() => {
+    getModImpl = async (remoteId: string) => ({
+      id: `mod_${remoteId}`,
+      remoteId,
+      name: `Mod ${remoteId}`,
+    });
+    invokeImpl = async (name: string) =>
+      name === "get_profile_vpk_manifest"
+        ? {
+            version: 1,
+            mods: {
+              a: { enabled: true, order: null, currentVpks: ["pak01_dir.vpk"] },
+              b: { enabled: false, order: null, currentVpks: [] },
+              c: { enabled: true, order: null, currentVpks: ["pak02_dir.vpk"] },
+            },
+          }
+        : undefined;
+  });
+
+  it("falls back to a dense order over the enabled mods only", async () => {
+    seed("default", { default: [] });
+
+    await usePersistedStore.getState().restoreModsFromManifest();
+
+    const orders = Object.fromEntries(
+      usePersistedStore
+        .getState()
+        .localMods.map((mod) => [mod.remoteId, mod.installOrder]),
+    );
+    expect(orders).toEqual({ a: 0, b: undefined, c: 1 });
   });
 });

@@ -1668,6 +1668,73 @@ mod tests {
   }
 
   #[test]
+  fn swapping_a_selection_puts_the_new_files_on_the_numbers_the_old_ones_held() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    // pak01 belongs to another mod: the swap must not drift onto it.
+    write_vpk(addons_path, "pak01_dir.vpk");
+    write_vpk(addons_path, "pak04_dir.vpk");
+    write_vpk(addons_path, "pak07_dir.vpk");
+    write_vpk(addons_path, "123_c.vpk");
+
+    let installed = VpkManager::new()
+      .swap_enabled_vpks(
+        addons_path,
+        "123",
+        &["pak04_dir.vpk".to_string(), "pak07_dir.vpk".to_string()],
+        &["a.vpk".to_string(), "b.vpk".to_string()],
+        &["c.vpk".to_string()],
+      )
+      .unwrap();
+
+    assert_eq!(installed, vec!["pak04_dir.vpk".to_string()]);
+    assert!(addons_path.join("123_a.vpk").is_file());
+    assert!(addons_path.join("123_b.vpk").is_file());
+    assert!(!addons_path.join("pak07_dir.vpk").exists());
+    assert!(addons_path.join("pak01_dir.vpk").is_file());
+  }
+
+  /// Mirrors what `switch_download_variant` does once the new archive is
+  /// extracted: disable the old files, drop the new ones in prefixed, then
+  /// enable them onto the numbers the old selection just released.
+  #[test]
+  fn switching_variant_keeps_its_pak_number_and_appends_the_surplus() {
+    let temp = tempfile::tempdir().unwrap();
+    let addons_path = temp.path();
+    write_vpk(addons_path, "pak02_dir.vpk");
+    write_vpk(addons_path, "pak03_dir.vpk");
+
+    let manager = VpkManager::new();
+    manager
+      .disable_vpks(
+        addons_path,
+        "123",
+        &["pak03_dir.vpk".to_string()],
+        &["old.vpk".to_string()],
+        MissingVpkPolicy::Strict,
+      )
+      .unwrap();
+    write_vpk(addons_path, "123_new_a.vpk");
+    write_vpk(addons_path, "123_new_b.vpk");
+
+    let installed = manager
+      .enable_vpks(
+        addons_path,
+        "123",
+        &["123_new_a.vpk".to_string(), "123_new_b.vpk".to_string()],
+        VpkPlacement::Reuse(vec![3]),
+      )
+      .unwrap();
+
+    assert_eq!(
+      installed,
+      vec!["pak03_dir.vpk".to_string(), "pak04_dir.vpk".to_string()]
+    );
+    assert!(addons_path.join("pak02_dir.vpk").is_file());
+    assert!(addons_path.join("123_old.vpk").is_file());
+  }
+
+  #[test]
   fn sweeping_removes_only_staging_artifacts() {
     let temp = tempfile::tempdir().unwrap();
     let addons_path = temp.path();
