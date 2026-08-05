@@ -15,6 +15,7 @@ import type { State } from "..";
 import {
   applyToModsAndActiveProfile,
   applyToModsAndAllProfiles,
+  checkActiveProfileMirror,
 } from "../utils/mod-slice";
 
 export type ModProgress = {
@@ -47,7 +48,6 @@ export type ModsState = {
     markAsInstalled?: boolean,
   ) => void;
   removeMod: (remoteId: string) => void;
-  setMods: (mods: LocalMod[]) => void;
   setModStatus: (remoteId: string, status: ModStatus) => void;
   setModProgress: (remoteId: string, progress: Progress) => void;
   clearMods: () => void;
@@ -88,7 +88,25 @@ export type ModsState = {
 export const modsDeepMergeKeys =
   [] as const satisfies readonly (keyof ModsState)[];
 
-export const createModsSlice: StateCreator<State, [], [], ModsState> = (
+const withMirrorInvariant = (slice: ModsState, get: () => State): ModsState => {
+  const wrapped: Record<string, unknown> = { ...slice };
+
+  for (const [name, value] of Object.entries(wrapped)) {
+    if (typeof value !== "function") {
+      continue;
+    }
+    const action = value as (...args: never[]) => unknown;
+    wrapped[name] = (...args: never[]) => {
+      const result = action(...args);
+      checkActiveProfileMirror(get(), name);
+      return result;
+    };
+  }
+
+  return wrapped as ModsState;
+};
+
+const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
   set,
   get,
 ) => ({
@@ -257,21 +275,23 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
       return;
     }
 
-    return set((state) => ({
-      localMods: state.localMods.map((mod) => {
-        if (mod.remoteId !== remoteId) return mod;
+    const now = new Date();
+    const updateMods = (mods: LocalMod[]) =>
+      mods.map((candidate) => {
+        if (candidate.remoteId !== remoteId) return candidate;
         return {
-          ...mod,
+          ...candidate,
           status,
           downloadedAt:
             (status === ModStatus.Downloaded &&
-              mod.status !== ModStatus.Installed) ||
-            (status === ModStatus.Installed && !mod.downloadedAt)
-              ? new Date()
-              : mod.downloadedAt,
+              candidate.status !== ModStatus.Installed) ||
+            (status === ModStatus.Installed && !candidate.downloadedAt)
+              ? now
+              : candidate.downloadedAt,
         };
-      }),
-    }));
+      });
+
+    set((state) => applyToModsAndActiveProfile(state, updateMods));
   },
 
   removeMod: (remoteId) =>
@@ -304,8 +324,6 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
       };
     }),
 
-  setMods: (mods) => set({ localMods: mods }),
-
   clearMods: () => set({ localMods: [], modProgress: {} }),
 
   setModProgress: (remoteId, progress) =>
@@ -327,42 +345,54 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
     vpks: string[],
     fileTree?: ModFileTree,
   ) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => ({
-        ...mod,
-        installedVpks: mod.remoteId === remoteId ? vpks : mod.installedVpks,
-        installedFileTree:
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
           mod.remoteId === remoteId
-            ? (fileTree ?? mod.installedFileTree)
-            : mod.installedFileTree,
-      })),
-    })),
+            ? {
+                ...mod,
+                installedVpks: vpks,
+                installedFileTree: fileTree ?? mod.installedFileTree,
+              }
+            : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   setSelectedDownloads: (remoteId: string, downloads: ModDownloadItem[]) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => ({
-        ...mod,
-        selectedDownloads:
-          mod.remoteId === remoteId ? downloads : mod.selectedDownloads,
-      })),
-    })),
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId
+            ? { ...mod, selectedDownloads: downloads }
+            : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   setModDownloads: (remoteId: string, downloads: ModDownloadItem[]) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => ({
-        ...mod,
-        downloads: mod.remoteId === remoteId ? downloads : mod.downloads,
-      })),
-    })),
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId ? { ...mod, downloads } : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   setActiveVariantArchive: (remoteId: string, archiveName: string) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => ({
-        ...mod,
-        activeVariantArchive:
-          mod.remoteId === remoteId ? archiveName : mod.activeVariantArchive,
-      })),
-    })),
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId
+            ? { ...mod, activeVariantArchive: archiveName }
+            : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   setAnalysisResult: (result) => set({ analysisResult: result }),
   setAnalysisDialogOpen: (open) => set({ analysisDialogOpen: open }),
@@ -370,23 +400,30 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
     set({ analysisResult: null, analysisDialogOpen: false }),
 
   setModOrder: (remoteId: string, order: number) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => ({
-        ...mod,
-        installOrder: mod.remoteId === remoteId ? order : mod.installOrder,
-      })),
-    })),
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) =>
+          mod.remoteId === remoteId ? { ...mod, installOrder: order } : mod,
+        );
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   reorderMods: (orderedRemoteIds: string[]) =>
-    set((state) => ({
-      localMods: state.localMods.map((mod) => {
-        const newOrder = orderedRemoteIds.indexOf(mod.remoteId);
-        return {
-          ...mod,
-          installOrder: newOrder >= 0 ? newOrder : mod.installOrder,
-        };
-      }),
-    })),
+    set((state) => {
+      const orderByRemoteId = new Map(
+        orderedRemoteIds.map((remoteId, index) => [remoteId, index]),
+      );
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((mod) => {
+          const newOrder = orderByRemoteId.get(mod.remoteId);
+          return newOrder === undefined
+            ? mod
+            : { ...mod, installOrder: newOrder };
+        });
+
+      return applyToModsAndActiveProfile(state, updateMods);
+    }),
 
   updateModVpksAfterReorder: (vpkMappings: Array<[string, string[]]>) =>
     set((state) => {
@@ -573,3 +610,12 @@ export const createModsSlice: StateCreator<State, [], [], ModsState> = (
       heroDetection: { ...state.heroDetection, ...progress },
     })),
 });
+
+export const createModsSlice: StateCreator<State, [], [], ModsState> = (
+  set,
+  get,
+  store,
+) => {
+  const slice = createBaseModsSlice(set, get, store);
+  return import.meta.env.DEV ? withMirrorInvariant(slice, get) : slice;
+};

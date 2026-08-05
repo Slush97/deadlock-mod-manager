@@ -951,6 +951,7 @@ export const createProfilesSlice: StateCreator<
           [profileId]: {
             ...profile,
             enabledMods: updatedEnabledMods,
+            mods: updatedLocalMods,
           },
         },
       }));

@@ -104,6 +104,14 @@ const seed = (
   });
 };
 
+const activeProfileMods = () => {
+  const state = usePersistedStore.getState();
+  return state.profiles[state.activeProfileId].mods;
+};
+
+const profileMods = (id: string) =>
+  usePersistedStore.getState().profiles[profileId(id)].mods;
+
 describe("setInstalledVpks", () => {
   beforeEach(() => {
     seed([
@@ -115,9 +123,7 @@ describe("setInstalledVpks", () => {
   });
 
   it("does not change the mod status", () => {
-    usePersistedStore.setState({
-      localMods: [makeMod("1", { status: ModStatus.Downloaded })],
-    });
+    seed([makeMod("1", { status: ModStatus.Downloaded })]);
     usePersistedStore.getState().setInstalledVpks("1", ["pak01_dir.vpk"]);
 
     expect(usePersistedStore.getState().localMods[0].status).toBe(
@@ -142,5 +148,87 @@ describe("setInstalledVpks", () => {
       usePersistedStore.getState().localMods[0].installedFileTree?.files[0]
         .name,
     ).toBe("fresh.vpk");
+  });
+});
+
+describe("dual writes to the active profile", () => {
+  beforeEach(() => {
+    seed(
+      [
+        makeMod("1", { status: ModStatus.Installed, installOrder: 0 }),
+        makeMod("2", { status: ModStatus.Downloaded, installOrder: 1 }),
+      ],
+      { other: [makeMod("1", { status: ModStatus.Downloaded })] },
+    );
+  });
+
+  it("setModStatus mirrors into the active profile", () => {
+    usePersistedStore.getState().setModStatus("2", ModStatus.Installing);
+
+    expect(usePersistedStore.getState().localMods[1].status).toBe(
+      ModStatus.Installing,
+    );
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+    expect(profileMods("other")[0].status).toBe(ModStatus.Downloaded);
+  });
+
+  it("setModStatus writes the same downloadedAt to both copies", () => {
+    usePersistedStore.getState().setModStatus("2", ModStatus.Installing);
+    usePersistedStore.getState().setModStatus("2", ModStatus.Installed);
+
+    const local = usePersistedStore.getState().localMods[1];
+    expect(local.downloadedAt).toBeInstanceOf(Date);
+    expect(activeProfileMods()[1].downloadedAt).toEqual(local.downloadedAt);
+  });
+
+  it("setInstalledVpks mirrors into the active profile", () => {
+    usePersistedStore
+      .getState()
+      .setInstalledVpks("1", ["pak01_dir.vpk"], fileTree("a.vpk"));
+
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+    expect(activeProfileMods()[0].installedVpks).toEqual(["pak01_dir.vpk"]);
+  });
+
+  it("setSelectedDownloads mirrors into the active profile", () => {
+    const downloads = [
+      { url: "https://example.test/a.zip", name: "a.zip", size: 1 },
+    ];
+    usePersistedStore.getState().setSelectedDownloads("1", downloads);
+
+    expect(activeProfileMods()[0].selectedDownloads).toEqual(downloads);
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("setModDownloads mirrors into the active profile", () => {
+    const downloads = [
+      { url: "https://example.test/b.zip", name: "b.zip", size: 2 },
+    ];
+    usePersistedStore.getState().setModDownloads("1", downloads);
+
+    expect(activeProfileMods()[0].downloads).toEqual(downloads);
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("setActiveVariantArchive mirrors into the active profile", () => {
+    usePersistedStore.getState().setActiveVariantArchive("1", "variant.zip");
+
+    expect(activeProfileMods()[0].activeVariantArchive).toBe("variant.zip");
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("setModOrder mirrors into the active profile", () => {
+    usePersistedStore.getState().setModOrder("2", 7);
+
+    expect(activeProfileMods()[1].installOrder).toBe(7);
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("reorderMods mirrors into the active profile and leaves unnamed mods alone", () => {
+    usePersistedStore.getState().reorderMods(["2"]);
+
+    expect(activeProfileMods()[1].installOrder).toBe(0);
+    expect(activeProfileMods()[0].installOrder).toBe(0);
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
   });
 });

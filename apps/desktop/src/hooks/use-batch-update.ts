@@ -31,6 +31,7 @@ export const useBatchUpdate = () => {
   const {
     getActiveProfile,
     setInstalledVpks,
+    setModStatus,
     setSelectedDownloads: setStoreSelectedDownloads,
     localMods,
     backupEnabled,
@@ -196,18 +197,7 @@ export const useBatchUpdate = () => {
             installedModInfo.modId,
             updatableMod.selectedDownloads,
           );
-
-          usePersistedStore.setState((state) => ({
-            localMods: state.localMods.map((mod) =>
-              mod.remoteId === installedModInfo.modId
-                ? {
-                    ...mod,
-                    downloadedAt: new Date(),
-                    status: ModStatus.Installed,
-                  }
-                : mod,
-            ),
-          }));
+          setModStatus(installedModInfo.modId, ModStatus.Installed);
         }
       }
 
