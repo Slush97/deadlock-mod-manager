@@ -295,14 +295,18 @@ export const createProfilesSlice: StateCreator<
         // this profile knew about would otherwise disappear from the library
         // with its files still there. Its install state indexes the deleted
         // profile's folder though, so pak names and order have to go.
-        const orphanedMods = deletedProfile.mods
-          .filter((mod) => !knownElsewhere.has(mod.remoteId))
-          .map((mod) => ({
+        const orphanedMods: LocalMod[] = [];
+        for (const mod of deletedProfile.mods) {
+          if (knownElsewhere.has(mod.remoteId)) {
+            continue;
+          }
+          orphanedMods.push({
             ...mod,
             status: ModStatus.Downloaded,
             installedVpks: [],
             installOrder: undefined,
-          }));
+          });
+        }
 
         const previousFallback =
           remainingProfiles[DEFAULT_PROFILE_ID] ?? createDefaultProfile();
