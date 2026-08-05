@@ -2,6 +2,7 @@ import type { ModDto } from "@deadlock-mods/shared";
 import type { StateCreator } from "zustand";
 import { SortType } from "@/lib/constants";
 import logger from "@/lib/logger";
+import { isInstalledModWithVpks } from "@/lib/mods/installed-helpers";
 import { ModStatusStateMachine } from "@/lib/state-machines/mod-status";
 import {
   type AnalyzeAddonsResult,
@@ -94,6 +95,24 @@ export const modsDeepMergeKeys =
 const fileStamp = (value: Date | null) =>
   value === null ? null : new Date(value).getTime();
 
+// Load order for the mods that have one, download recency for the rest. A mod
+// only carries `installOrder` while it is installed (D-1), so the fallback is
+// what every non-installed mod sorts by.
+const byLoadOrder = (left: LocalMod, right: LocalMod) => {
+  const leftOrder = left.installOrder ?? Number.POSITIVE_INFINITY;
+  const rightOrder = right.installOrder ?? Number.POSITIVE_INFINITY;
+  if (leftOrder !== rightOrder) {
+    return leftOrder - rightOrder;
+  }
+  const leftDate = left.downloadedAt
+    ? new Date(left.downloadedAt).getTime()
+    : 0;
+  const rightDate = right.downloadedAt
+    ? new Date(right.downloadedAt).getTime()
+    : 0;
+  return leftDate - rightDate;
+};
+
 const withMirrorInvariant = (slice: ModsState, get: () => State): ModsState => {
   const wrapped: Record<string, unknown> = { ...slice };
 
@@ -130,17 +149,10 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
         return state;
       }
 
-      const maxOrder =
-        state.localMods.length > 0
-          ? Math.max(...state.localMods.map((m) => m.installOrder ?? -1))
-          : -1;
-      const installOrder = additional?.installOrder ?? maxOrder + 1;
-
       const effectiveStatus = additional?.status ?? ModStatus.Downloading;
       const newMod = {
         ...mod,
         status: ModStatus.Downloading,
-        installOrder,
         ...additional,
         downloadedAt:
           additional?.downloadedAt ??
@@ -487,15 +499,28 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
       return applyToModsAndActiveProfile(state, updateMods);
     }),
 
+  // The result is always a dense 0..n-1 over the installed mods and nothing
+  // else: an order on a mod with no files on disk indexes a pak number that
+  // belongs to somebody else. Installed mods the caller left out follow the
+  // ones it named, which is where the backend puts them too.
   reorderMods: (orderedRemoteIds: string[]) =>
     set((state) => {
+      const installed = state.localMods.filter(isInstalledModWithVpks);
+      const named = orderedRemoteIds.filter((remoteId) =>
+        installed.some((mod) => mod.remoteId === remoteId),
+      );
+      const unnamed = installed
+        .filter((mod) => !named.includes(mod.remoteId))
+        .sort(byLoadOrder)
+        .map((mod) => mod.remoteId);
+
       const orderByRemoteId = new Map(
-        orderedRemoteIds.map((remoteId, index) => [remoteId, index]),
+        [...named, ...unnamed].map((remoteId, index) => [remoteId, index]),
       );
       const updateMods = (mods: LocalMod[]) =>
         mods.map((mod) => {
           const newOrder = orderByRemoteId.get(mod.remoteId);
-          return newOrder === undefined
+          return newOrder === mod.installOrder
             ? mod
             : { ...mod, installOrder: newOrder };
         });
@@ -538,29 +563,8 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
       return applyToModsAndActiveProfile(state, updateMods);
     }),
 
-  getOrderedMods: () => {
-    const { localMods } = get();
-
-    const installedMods = localMods.filter(
-      (mod) =>
-        mod.status === ModStatus.Installed &&
-        mod.installedVpks &&
-        mod.installedVpks.length > 0,
-    );
-
-    const modsWithOrder = installedMods.map((mod, index) =>
-      Object.assign({}, mod, { installOrder: mod.installOrder ?? index }),
-    );
-
-    return modsWithOrder.sort((a, b) => {
-      if (a.installOrder !== b.installOrder) {
-        return (a.installOrder ?? 999) - (b.installOrder ?? 999);
-      }
-      const dateA = a.downloadedAt ? new Date(a.downloadedAt).getTime() : 0;
-      const dateB = b.downloadedAt ? new Date(b.downloadedAt).getTime() : 0;
-      return dateA - dateB;
-    });
-  },
+  getOrderedMods: () =>
+    get().localMods.filter(isInstalledModWithVpks).sort(byLoadOrder),
 
   getNextInstallOrder: () => {
     const { localMods } = get();

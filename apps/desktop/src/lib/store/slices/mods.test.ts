@@ -418,12 +418,109 @@ describe("dual writes to the active profile", () => {
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
   });
 
-  it("reorderMods mirrors into the active profile and leaves unnamed mods alone", () => {
-    usePersistedStore.getState().reorderMods(["2"]);
+  it("reorderMods mirrors into the active profile", () => {
+    seed([
+      makeMod("1", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak01_dir.vpk"],
+        installOrder: 0,
+      }),
+      makeMod("2", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak02_dir.vpk"],
+        installOrder: 1,
+      }),
+    ]);
 
+    usePersistedStore.getState().reorderMods(["2", "1"]);
+
+    expect(activeProfileMods()[0].installOrder).toBe(1);
     expect(activeProfileMods()[1].installOrder).toBe(0);
-    expect(activeProfileMods()[0].installOrder).toBe(0);
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+});
+
+describe("reorderMods", () => {
+  const installed = (remoteId: string, installOrder?: number) =>
+    makeMod(remoteId, {
+      status: ModStatus.Installed,
+      installedVpks: [`pak0${remoteId}_dir.vpk`],
+      installOrder,
+    });
+
+  it("clears the order of mods that are not installed", () => {
+    seed([
+      installed("1", 0),
+      makeMod("2", { status: ModStatus.Downloaded, installOrder: 1 }),
+      makeMod("3", {
+        status: ModStatus.Installed,
+        installedVpks: [],
+        installOrder: 2,
+      }),
+    ]);
+
+    usePersistedStore.getState().reorderMods(["1"]);
+
+    const mods = usePersistedStore.getState().localMods;
+    expect(mods[0].installOrder).toBe(0);
+    expect(mods[1].installOrder).toBeUndefined();
+    expect(mods[2].installOrder).toBeUndefined();
+  });
+
+  it("renumbers installed mods densely from zero", () => {
+    seed([installed("1", 4), installed("2", 9), installed("3", 12)]);
+
+    usePersistedStore.getState().reorderMods(["3", "1", "2"]);
+
+    const orders = Object.fromEntries(
+      usePersistedStore
+        .getState()
+        .localMods.map((m) => [m.remoteId, m.installOrder]),
+    );
+    expect(orders).toEqual({ "1": 1, "2": 2, "3": 0 });
+  });
+
+  it("appends installed mods the caller did not name", () => {
+    seed([installed("1", 0), installed("2", 1), installed("3", 2)]);
+
+    usePersistedStore.getState().reorderMods(["3"]);
+
+    const orders = Object.fromEntries(
+      usePersistedStore
+        .getState()
+        .localMods.map((m) => [m.remoteId, m.installOrder]),
+    );
+    expect(orders).toEqual({ "1": 1, "2": 2, "3": 0 });
+  });
+});
+
+describe("getOrderedMods", () => {
+  it("puts mods without an order last, oldest download first", () => {
+    seed([
+      makeMod("ordered", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak02_dir.vpk"],
+        installOrder: 1,
+      }),
+      makeMod("new", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak04_dir.vpk"],
+        downloadedAt: new Date("2026-02-01T00:00:00.000Z"),
+      }),
+      makeMod("old", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak03_dir.vpk"],
+        downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+      }),
+      makeMod("downloaded", { status: ModStatus.Downloaded, installOrder: 0 }),
+    ]);
+
+    expect(
+      usePersistedStore
+        .getState()
+        .getOrderedMods()
+        .map((m) => m.remoteId),
+    ).toEqual(["ordered", "old", "new"]);
   });
 });
 
@@ -489,6 +586,24 @@ describe("addLocalMod", () => {
       usePersistedStore.getState().localMods.map((m) => m.remoteId),
     ).toEqual(["1", "2"]);
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+
+  it("assigns no install order at download time", () => {
+    seed([
+      makeMod("1", {
+        status: ModStatus.Installed,
+        installedVpks: ["pak01_dir.vpk"],
+        installOrder: 0,
+      }),
+    ]);
+
+    usePersistedStore
+      .getState()
+      .addLocalMod({ id: "mod_2", remoteId: "2", name: "Mod 2" } as never);
+
+    expect(
+      usePersistedStore.getState().localMods[1].installOrder,
+    ).toBeUndefined();
   });
 });
 
