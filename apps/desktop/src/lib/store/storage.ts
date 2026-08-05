@@ -2,11 +2,15 @@ import { getStore, type Store } from "@tauri-apps/plugin-store";
 import type { StateStorage } from "zustand/middleware";
 import logger from "@/lib/logger";
 import { STORE_NAME } from "../constants";
+import { isPlainObject } from "./merge";
 
 const RETRY_DELAYS_MS: readonly number[] = [50, 150, 400];
 
+export type StorageFailureKind = "read" | "corrupt";
+
 export type StorageReadyStatus = {
   ok: boolean;
+  kind?: StorageFailureKind;
   reason?: string;
 };
 
@@ -19,9 +23,10 @@ let storageReadyPromise: Promise<StorageReadyStatus> =
 
 // Returns the promise that resolves once the very first getItem settles.
 // `ok: true` means the persisted state was loaded (or was missing entirely);
-// `ok: false` means the read failed permanently and the write gate stayed
-// closed for this session, so subsequent setItem calls will no-op rather than
-// clobber the on-disk blob with default state.
+// `ok: false` means the read failed permanently (`kind: "read"`) or came back
+// unusable (`kind: "corrupt"`) and the write gate stayed closed for this
+// session, so subsequent setItem calls will no-op rather than clobber the
+// on-disk blob with default state.
 //
 // Exposed as a function so tests (and dynamic re-imports) can observe the
 // current latch even after `__resetForTests()` swaps it.
@@ -71,12 +76,42 @@ const tryRead = async (key: string): Promise<string | null> => {
   throw lastError;
 };
 
+type BlobInspection =
+  | { ok: true; version: number }
+  | { ok: false; reason: string };
+
+// zustand only takes its version-mismatch branch when `typeof version` is
+// "number"; anything else skips migrate() entirely and merges the raw persisted
+// object into live state. So an unparseable or version-less blob would be
+// grafted on unmigrated and then saved back in that shape. Inspect the string
+// before zustand ever sees it and fail closed instead — no merge, gate stays
+// shut, no auto-repair, because the on-disk blob is the user's only copy.
+const inspectBlob = (raw: string): BlobInspection => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : String(error ?? "unknown");
+    return { ok: false, reason: `not valid JSON (${detail})` };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, reason: `expected an object, got ${typeof parsed}` };
+  }
+  if (typeof parsed.version !== "number") {
+    return {
+      ok: false,
+      reason: `version is ${JSON.stringify(parsed.version) ?? "undefined"}, expected a number`,
+    };
+  }
+  return { ok: true, version: parsed.version };
+};
+
 const storage: StateStorage = {
   getItem: async (key: string): Promise<string | null> => {
+    let value: string | null;
     try {
-      const value = await tryRead(key);
-      markStorageReady();
-      return value;
+      value = await tryRead(key);
     } catch (error) {
       // Permanent read failure: do NOT flip the gate. Leaving it closed means
       // subsequent setItem calls drop instead of clobbering the on-disk state
@@ -85,7 +120,7 @@ const storage: StateStorage = {
       // via the `storageReady` promise.
       const reason =
         error instanceof Error ? error.message : String(error ?? "unknown");
-      storageReadyResolve({ ok: false, reason });
+      storageReadyResolve({ ok: false, kind: "read", reason });
       logger
         .withError(error)
         .withMetadata({ key })
@@ -94,6 +129,26 @@ const storage: StateStorage = {
         );
       return null;
     }
+
+    if (value !== null) {
+      const blob = inspectBlob(value);
+      if (!blob.ok) {
+        storageReadyResolve({
+          ok: false,
+          kind: "corrupt",
+          reason: blob.reason,
+        });
+        logger
+          .withMetadata({ key, reason: blob.reason })
+          .error(
+            "Persist getItem read a corrupt blob; write gate stays closed for this session",
+          );
+        return null;
+      }
+    }
+
+    markStorageReady();
+    return value;
   },
 
   setItem: async (key: string, value: string): Promise<void> => {

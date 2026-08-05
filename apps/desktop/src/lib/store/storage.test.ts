@@ -19,6 +19,11 @@ const memoryStore = (): BackingStore => ({
 let getStoreImpl: () => Promise<BackingStore | null> = async () =>
   memoryStore();
 
+// getItem only accepts blobs zustand can actually migrate, so fixtures have to
+// carry a numeric version.
+const blobAt = (version: number): string =>
+  JSON.stringify({ state: { gamePath: `/games/v${version}` }, version });
+
 mock.module("@tauri-apps/plugin-store", () => ({
   getStore: () => getStoreImpl(),
 }));
@@ -62,14 +67,14 @@ describe("storage write gate", () => {
   });
 
   it("allows setItem after a successful getItem flips the gate", async () => {
-    memory.set("local-config", "v1");
+    memory.set("local-config", blobAt(1));
     await storage.getItem("local-config");
-    await storage.setItem("local-config", "v2");
-    expect(memory.get("local-config")).toBe("v2");
+    await storage.setItem("local-config", blobAt(2));
+    expect(memory.get("local-config")).toBe(blobAt(2));
   });
 
   it("storageReady resolves with ok=true after a successful read", async () => {
-    memory.set("local-config", "v1");
+    memory.set("local-config", blobAt(1));
     await storage.getItem("local-config");
     const status = await storageModule.storageReady();
     expect(status.ok).toBe(true);
@@ -113,14 +118,14 @@ describe("storage write gate", () => {
         throw new Error("transient");
       }
       return {
-        get: async () => "v-from-retry",
+        get: async () => blobAt(3),
         set: async () => {},
         delete: async () => {},
       };
     };
 
     const result = await storage.getItem("local-config");
-    expect(result).toBe("v-from-retry");
+    expect(result).toBe(blobAt(3));
     expect(callCount).toBe(3);
     const status = await storageModule.storageReady();
     expect(status.ok).toBe(true);
@@ -174,6 +179,42 @@ describe("storage write gate", () => {
 
     await storage.setItem("local-config", "should-not-be-written");
     expect(memory.get("local-config")).toBe("preexisting");
+  });
+
+  it("fails closed when the persisted blob has no numeric version", async () => {
+    // zustand would skip migrate() and merge this raw state, then save the
+    // unmigrated shape back over the user's data.
+    const corrupt = JSON.stringify({ state: { gamePath: "/games" } });
+    memory.set("local-config", corrupt);
+
+    const result = await storage.getItem("local-config");
+    expect(result).toBe(null);
+
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(false);
+    expect(status.kind).toBe("corrupt");
+    expect(status.reason).toContain("expected a number");
+
+    await storage.setItem("local-config", blobAt(24));
+    expect(memory.get("local-config")).toBe(corrupt);
+  });
+
+  it("fails closed when the persisted blob is not valid JSON", async () => {
+    memory.set("local-config", "{truncated");
+
+    expect(await storage.getItem("local-config")).toBe(null);
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(false);
+    expect(status.kind).toBe("corrupt");
+
+    await storage.setItem("local-config", blobAt(24));
+    expect(memory.get("local-config")).toBe("{truncated");
+  });
+
+  it("treats a missing key as a clean first run, not corruption", async () => {
+    expect(await storage.getItem("local-config")).toBe(null);
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(true);
   });
 
   it("propagates setItem failures to the logger but does not throw", async () => {

@@ -74,10 +74,14 @@ const App = () => {
     await usePersistedStore.persist.rehydrate();
     const status = await storageReady();
     if (!status.ok) {
-      toast.error(t("persist.loadFailed"), {
-        description: t("persist.loadFailedDescription", {
-          reason: status.reason ?? "unknown",
-        }),
+      const isCorrupt = status.kind === "corrupt";
+      toast.error(t(isCorrupt ? "persist.corrupt" : "persist.loadFailed"), {
+        description: t(
+          isCorrupt
+            ? "persist.corruptDescription"
+            : "persist.loadFailedDescription",
+          { reason: status.reason ?? "unknown" },
+        ),
       });
     }
     await initializeApiUrl();
