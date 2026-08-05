@@ -7,7 +7,7 @@ type BackingStore = {
 };
 
 const memory = new Map<string, string>();
-let getStoreImpl: () => Promise<BackingStore> = async () => ({
+const memoryStore = (): BackingStore => ({
   get: async (k) => memory.get(k),
   set: async (k, v) => {
     memory.set(k, v);
@@ -16,6 +16,8 @@ let getStoreImpl: () => Promise<BackingStore> = async () => ({
     memory.delete(k);
   },
 });
+let getStoreImpl: () => Promise<BackingStore | null> = async () =>
+  memoryStore();
 
 mock.module("@tauri-apps/plugin-store", () => ({
   getStore: () => getStoreImpl(),
@@ -45,15 +47,7 @@ describe("storage write gate", () => {
     memory.clear();
     storageModule.__resetForTests();
     // Reset the getStore mock to the in-memory backend.
-    getStoreImpl = async () => ({
-      get: async (k) => memory.get(k),
-      set: async (k, v) => {
-        memory.set(k, v);
-      },
-      delete: async (k) => {
-        memory.delete(k);
-      },
-    });
+    getStoreImpl = async () => memoryStore();
   });
 
   it("drops setItem before any getItem has completed", async () => {
@@ -130,6 +124,56 @@ describe("storage write gate", () => {
     expect(callCount).toBe(3);
     const status = await storageModule.storageReady();
     expect(status.ok).toBe(true);
+  });
+
+  it("keeps the gate closed across the whole app hydrate sequence", async () => {
+    // Regression: app.tsx used to call markStorageReady() from a `finally`
+    // around persist.rehydrate(), reopening the gate after a permanent read
+    // failure so the next save overwrote the user's library with defaults.
+    memory.set("local-config", "preexisting");
+    getStoreImpl = async () => {
+      throw new Error("store unavailable");
+    };
+
+    // zustand's rehydrate() reads through getItem, then app.tsx awaits the latch.
+    await storage.getItem("local-config");
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(false);
+
+    // Even once the plugin recovers, writes stay dropped for the session.
+    getStoreImpl = async () => memoryStore();
+    await storage.setItem("local-config", JSON.stringify({ state: {} }));
+    expect(memory.get("local-config")).toBe("preexisting");
+  });
+
+  it("treats a null store as an error, retries, then fails closed", async () => {
+    let callCount = 0;
+    getStoreImpl = async () => {
+      callCount++;
+      return null;
+    };
+    memory.set("local-config", "preexisting");
+
+    const result = await storage.getItem("local-config");
+    expect(result).toBe(null);
+    // 1 initial + 3 retries; a null store must not short-circuit as "no data".
+    expect(callCount).toBe(4);
+
+    const status = await storageModule.storageReady();
+    expect(status.ok).toBe(false);
+    expect(status.reason).toContain("is not loaded");
+
+    await storage.setItem("local-config", "should-be-dropped");
+    expect(memory.get("local-config")).toBe("preexisting");
+  });
+
+  it("drops setItem when the store is not loaded even with the gate open", async () => {
+    storageModule.markStorageReady();
+    memory.set("local-config", "preexisting");
+    getStoreImpl = async () => null;
+
+    await storage.setItem("local-config", "should-not-be-written");
+    expect(memory.get("local-config")).toBe("preexisting");
   });
 
   it("propagates setItem failures to the logger but does not throw", async () => {

@@ -1,4 +1,4 @@
-import { getStore } from "@tauri-apps/plugin-store";
+import { getStore, type Store } from "@tauri-apps/plugin-store";
 import type { StateStorage } from "zustand/middleware";
 import logger from "@/lib/logger";
 import { STORE_NAME } from "../constants";
@@ -38,13 +38,25 @@ export const markStorageReady = (): void => {
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+// `getStore` resolves to null when the plugin has not loaded state.json yet.
+// Optional-chaining through that null would report "store loaded, key absent"
+// for what is really "store not loaded", flipping the write gate open on an
+// unread store so the next save clobbers the on-disk blob with defaults. Raise
+// it instead: getItem retries it, setItem/removeItem log and drop it.
+const requireStore = async (): Promise<Store> => {
+  const store = await getStore(STORE_NAME);
+  if (!store) {
+    throw new Error(`Store "${STORE_NAME}" is not loaded`);
+  }
+  return store;
+};
+
 const tryRead = async (key: string): Promise<string | null> => {
   let lastError: unknown;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
-      const store = await getStore(STORE_NAME);
-      const value = await store?.get<string>(key);
-      return value ?? null;
+      const store = await requireStore();
+      return (await store.get<string>(key)) ?? null;
     } catch (error) {
       lastError = error;
       const isLast = attempt === RETRY_DELAYS_MS.length;
@@ -94,9 +106,9 @@ const storage: StateStorage = {
       return;
     }
     try {
-      const store = await getStore(STORE_NAME);
-      await store?.set(key, value);
-      await store?.save();
+      const store = await requireStore();
+      await store.set(key, value);
+      await store.save();
     } catch (error) {
       logger
         .withError(error)
@@ -115,9 +127,9 @@ const storage: StateStorage = {
       return;
     }
     try {
-      const store = await getStore(STORE_NAME);
-      await store?.delete(key);
-      await store?.save();
+      const store = await requireStore();
+      await store.delete(key);
+      await store.save();
     } catch (error) {
       logger
         .withError(error)
