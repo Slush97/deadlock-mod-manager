@@ -98,7 +98,7 @@ export const getGameBananaFileservers = async (): Promise<FileserverDto[]> => {
 };
 
 export const checkModUpdates = async (
-  mods: Array<{ remoteId: string; installedAt: Date }>,
+  mods: Array<{ remoteId: string; installedAt: string }>,
 ) => {
   return await apiRequest<{
     updates: Array<{

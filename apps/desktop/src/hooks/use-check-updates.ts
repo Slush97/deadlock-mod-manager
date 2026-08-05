@@ -5,8 +5,8 @@ import {
   REFETCH_INTERVAL_MOD_UPDATES,
   STALE_TIME_API,
 } from "@/lib/query-constants";
+import { buildUpdateCheckPayload } from "@/lib/mods/update-check";
 import { usePersistedStore } from "@/lib/store";
-import { ModStatus } from "@/types/mods";
 
 type CheckUpdatesData = Awaited<ReturnType<typeof checkModUpdates>>;
 
@@ -16,21 +16,7 @@ export const useCheckUpdates = (options?: {
 }) => {
   const localMods = usePersistedStore((state) => state.localMods);
 
-  const installedMods = localMods.filter(
-    (mod) =>
-      mod.status === ModStatus.Installed &&
-      mod.remoteId &&
-      !mod.remoteId.startsWith("local://"),
-  );
-
-  const modsToCheck = installedMods.map((mod) => ({
-    remoteId: mod.remoteId,
-    installedAt:
-      mod.downloadedAt ??
-      mod.selectedDownloads?.[0]?.createdAt ??
-      mod.createdAt ??
-      new Date(0),
-  }));
+  const modsToCheck = buildUpdateCheckPayload(localMods);
 
   const query = useQuery({
     queryKey: ["check-mod-updates", modsToCheck],
