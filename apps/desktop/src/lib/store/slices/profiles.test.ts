@@ -1,0 +1,207 @@
+import { beforeEach, describe, expect, it, mock } from "bun:test";
+import type { LocalMod } from "@/types/mods";
+import type { ModProfile, ProfileId } from "@/types/profiles";
+
+const noop = () => undefined;
+
+let invokeImpl: (name: string) => Promise<unknown> = async () => undefined;
+
+const createLoggerMockExports = () => {
+  const make = (): Record<string, unknown> => {
+    const obj: Record<string, unknown> = {};
+    obj.withMetadata = () => make();
+    obj.withError = () => make();
+    obj.warn = noop;
+    obj.error = noop;
+    obj.info = noop;
+    obj.debug = noop;
+    obj.trace = noop;
+    return obj;
+  };
+  return { createLogger: () => make(), default: make() };
+};
+
+mock.module("@/lib/logger", createLoggerMockExports);
+mock.module(
+  new URL("../../logger.ts", import.meta.url).href,
+  createLoggerMockExports,
+);
+mock.module("@tauri-apps/api/core", () => ({
+  invoke: (name: string) => invokeImpl(name),
+}));
+mock.module("@tauri-apps/plugin-store", () => ({ getStore: async () => null }));
+mock.module("@tauri-apps/plugin-log", () => ({
+  debug: noop,
+  error: noop,
+  info: noop,
+  trace: noop,
+  warn: noop,
+}));
+mock.module("@/lib/api-client", () => ({
+  BASE_URL: "http://test.local",
+  getMod: async () => null,
+}));
+mock.module("@/lib/plugins", () => ({ getPlugins: () => [] }));
+
+const { ModStatus } = await import("@/types/mods");
+const { usePersistedStore } = await import("..");
+
+const profileId = (id: string) => id as unknown as ProfileId;
+
+const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
+  ({
+    id: `mod_${remoteId}`,
+    remoteId,
+    name: `Mod ${remoteId}`,
+    status: ModStatus.Installed,
+    installedVpks: ["pak01_dir.vpk"],
+    installOrder: 3,
+    downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+    installedFileTree: {
+      files: [
+        {
+          name: "a.vpk",
+          path: "a.vpk",
+          size: 1,
+          is_selected: true,
+          archive_name: "a.zip",
+        },
+      ],
+      total_files: 1,
+      has_multiple_files: false,
+    },
+    detectedHero: "abrams",
+    ...overrides,
+  }) as LocalMod;
+
+const makeProfile = (id: string, mods: LocalMod[]): ModProfile => ({
+  id: profileId(id),
+  name: id,
+  createdAt: new Date(0),
+  enabledMods: {},
+  isDefault: id === "default",
+  folderName: id === "default" ? null : `folder_${id}`,
+  mods,
+});
+
+const seed = (
+  activeProfileId: string,
+  profiles: Record<string, LocalMod[]>,
+) => {
+  usePersistedStore.setState({
+    activeProfileId: profileId(activeProfileId),
+    localMods: [...profiles[activeProfileId]],
+    profiles: Object.fromEntries(
+      Object.entries(profiles).map(([id, mods]) => [
+        profileId(id),
+        makeProfile(id, mods),
+      ]),
+    ),
+  });
+};
+
+const defaultMods = () =>
+  usePersistedStore.getState().profiles[profileId("default")].mods;
+
+describe("deleteProfile", () => {
+  beforeEach(() => {
+    invokeImpl = async () => undefined;
+  });
+
+  it("merges mods no other profile knows about into the fallback, stripped of install state", async () => {
+    seed("custom", {
+      default: [makeMod("shared")],
+      custom: [makeMod("shared"), makeMod("only-here")],
+    });
+
+    const deleted = await usePersistedStore
+      .getState()
+      .deleteProfile(profileId("custom"));
+
+    expect(deleted).toBe(true);
+    expect(usePersistedStore.getState().activeProfileId).toBe(
+      profileId("default"),
+    );
+    expect(defaultMods().map((mod) => mod.remoteId)).toEqual([
+      "shared",
+      "only-here",
+    ]);
+
+    const merged = defaultMods()[1];
+    expect(merged.status).toBe(ModStatus.Downloaded);
+    expect(merged.installedVpks).toEqual([]);
+    expect(merged.installOrder).toBeUndefined();
+    expect(merged.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(merged.installedFileTree?.files[0].name).toBe("a.vpk");
+    expect(merged.detectedHero).toBe("abrams");
+  });
+
+  it("keeps localMods mirroring the fallback profile after the merge", async () => {
+    seed("custom", {
+      default: [],
+      custom: [makeMod("only-here")],
+    });
+
+    await usePersistedStore.getState().deleteProfile(profileId("custom"));
+
+    expect(usePersistedStore.getState().localMods).toEqual(defaultMods());
+  });
+
+  it("mirrors the merge into localMods when the fallback is already active", async () => {
+    seed("default", {
+      default: [makeMod("shared")],
+      custom: [makeMod("shared"), makeMod("only-here")],
+    });
+
+    await usePersistedStore.getState().deleteProfile(profileId("custom"));
+
+    expect(usePersistedStore.getState().activeProfileId).toBe(
+      profileId("default"),
+    );
+    expect(usePersistedStore.getState().localMods).toEqual(defaultMods());
+    expect(defaultMods().map((mod) => mod.remoteId)).toEqual([
+      "shared",
+      "only-here",
+    ]);
+  });
+
+  it("restores localMods from the current fallback state when deletion fails", async () => {
+    seed("custom", {
+      default: [makeMod("in-default")],
+      custom: [makeMod("only-here")],
+    });
+
+    invokeImpl = async (name: string) => {
+      if (name === "delete_profile_folder") {
+        throw new Error("folder busy");
+      }
+      return undefined;
+    };
+
+    const deleted = await usePersistedStore
+      .getState()
+      .deleteProfile(profileId("custom"));
+
+    expect(deleted).toBe(false);
+    expect(usePersistedStore.getState().activeProfileId).toBe(
+      profileId("default"),
+    );
+    expect(
+      usePersistedStore.getState().localMods.map((mod) => mod.remoteId),
+    ).toEqual(["in-default"]);
+    expect(
+      usePersistedStore.getState().profiles[profileId("custom")],
+    ).toBeDefined();
+  });
+
+  it("refuses to delete the default profile", async () => {
+    seed("default", { default: [makeMod("shared")] });
+
+    const deleted = await usePersistedStore
+      .getState()
+      .deleteProfile(profileId("default"));
+
+    expect(deleted).toBe(false);
+    expect(defaultMods()).toHaveLength(1);
+  });
+});

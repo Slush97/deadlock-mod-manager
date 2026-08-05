@@ -248,8 +248,6 @@ export const createProfilesSlice: StateCreator<
     }
 
     const isDeletingActiveProfile = activeProfileId === profileId;
-    const fallbackProfile =
-      profiles[DEFAULT_PROFILE_ID] ?? createDefaultProfile();
     let switchedToFallback = false;
 
     try {
@@ -257,14 +255,13 @@ export const createProfilesSlice: StateCreator<
         set({ isSwitching: true });
 
         await invoke("switch_profile", {
-          profileFolder: fallbackProfile.folderName,
+          profileFolder: profiles[DEFAULT_PROFILE_ID]?.folderName ?? null,
         });
         switchedToFallback = true;
         logger
           .withMetadata({
             deletedProfileId: profileId,
             fallbackProfileId: DEFAULT_PROFILE_ID,
-            fallbackFolderName: fallbackProfile.folderName,
           })
           .info("Switched to fallback profile before deletion");
       }
@@ -284,41 +281,74 @@ export const createProfilesSlice: StateCreator<
       const deletedAt = new Date();
 
       set((state) => {
+        const deletedProfile = state.profiles[profileId] ?? profile;
         const remainingProfiles = { ...state.profiles };
-
-        if (!remainingProfiles[DEFAULT_PROFILE_ID]) {
-          remainingProfiles[DEFAULT_PROFILE_ID] = fallbackProfile;
-        }
-
         delete remainingProfiles[profileId];
 
-        if (!isDeletingActiveProfile) {
+        const knownElsewhere = new Set(
+          Object.values(remainingProfiles).flatMap((remaining) =>
+            remaining.mods.map((mod) => mod.remoteId),
+          ),
+        );
+
+        // The archive on disk survives the profile folder, so a mod that only
+        // this profile knew about would otherwise disappear from the library
+        // with its files still there. Its install state indexes the deleted
+        // profile's folder though, so pak names and order have to go.
+        const orphanedMods = deletedProfile.mods
+          .filter((mod) => !knownElsewhere.has(mod.remoteId))
+          .map((mod) => ({
+            ...mod,
+            status: ModStatus.Downloaded,
+            installedVpks: [],
+            installOrder: undefined,
+          }));
+
+        const previousFallback =
+          remainingProfiles[DEFAULT_PROFILE_ID] ?? createDefaultProfile();
+        const fallbackProfile: ModProfile = {
+          ...previousFallback,
+          mods: [...previousFallback.mods, ...orphanedMods],
+          lastUsed: isDeletingActiveProfile
+            ? deletedAt
+            : previousFallback.lastUsed,
+        };
+
+        const nextProfiles = {
+          ...remainingProfiles,
+          [DEFAULT_PROFILE_ID]: fallbackProfile,
+        };
+
+        if (isDeletingActiveProfile) {
           return {
-            profiles: remainingProfiles,
+            profiles: nextProfiles,
+            activeProfileId: DEFAULT_PROFILE_ID,
+            localMods: [...fallbackProfile.mods],
           };
         }
 
-        const nextActiveProfile = remainingProfiles[DEFAULT_PROFILE_ID];
+        // localMods mirrors the active profile, so it has to follow the merge
+        // when the fallback profile is the one the user is looking at.
+        if (state.activeProfileId === DEFAULT_PROFILE_ID) {
+          return {
+            profiles: nextProfiles,
+            localMods: [...fallbackProfile.mods],
+          };
+        }
 
-        return {
-          profiles: {
-            ...remainingProfiles,
-            [DEFAULT_PROFILE_ID]: {
-              ...nextActiveProfile,
-              lastUsed: deletedAt,
-            },
-          },
-          activeProfileId: DEFAULT_PROFILE_ID,
-          localMods: [...nextActiveProfile.mods],
-        };
+        return { profiles: nextProfiles };
       });
 
       return true;
     } catch (error) {
       if (switchedToFallback) {
-        set({
-          activeProfileId: DEFAULT_PROFILE_ID,
-          localMods: [...fallbackProfile.mods],
+        set((state) => {
+          const fallbackProfile =
+            state.profiles[DEFAULT_PROFILE_ID] ?? createDefaultProfile();
+          return {
+            activeProfileId: DEFAULT_PROFILE_ID,
+            localMods: [...fallbackProfile.mods],
+          };
         });
       }
       logger
