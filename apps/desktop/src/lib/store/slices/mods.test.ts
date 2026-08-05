@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, mock } from "bun:test";
+import type { ModDto } from "@deadlock-mods/shared";
 import type { LocalMod, ModFileTree } from "@/types/mods";
 import type { ModProfile, ProfileId } from "@/types/profiles";
 
@@ -52,6 +53,21 @@ const makeMod = (remoteId: string, overrides: Partial<LocalMod> = {}) =>
     status: ModStatus.Downloaded,
     ...overrides,
   }) as LocalMod;
+
+const makeDto = (remoteId: string, overrides: Partial<ModDto> = {}) =>
+  ({
+    id: `mod_${remoteId}`,
+    remoteId,
+    name: `Fresh ${remoteId}`,
+    description: "fresh description",
+    author: "fresh author",
+    likes: 42,
+    tags: ["fresh"],
+    images: [],
+    isNSFW: false,
+    filesUpdatedAt: null,
+    ...overrides,
+  }) as ModDto;
 
 const makeProfile = (id: string, mods: LocalMod[]): ModProfile => ({
   id: profileId(id),
@@ -175,6 +191,111 @@ describe("setInstalledFileTree", () => {
     usePersistedStore.getState().setInstalledFileTree("1", fileTree("new.vpk"));
 
     expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+  });
+});
+
+describe("refreshModMetadata", () => {
+  const filesUpdatedAt = new Date("2026-02-01T00:00:00.000Z");
+
+  const installed = (overrides: Partial<LocalMod> = {}) =>
+    makeMod("1", {
+      name: "Stale 1",
+      description: "stale description",
+      author: "stale author",
+      likes: 1,
+      tags: ["stale"],
+      status: ModStatus.Installed,
+      installedVpks: ["pak01_dir.vpk"],
+      installedFileTree: fileTree("a.vpk"),
+      installOrder: 3,
+      downloadedAt: new Date("2026-01-01T00:00:00.000Z"),
+      selectedDownloads: [
+        { url: "https://example.test/a.zip", name: "a.zip", size: 1 },
+      ],
+      activeVariantArchive: "a.zip",
+      detectedHero: "abrams",
+      usesCriticalPaths: true,
+      heroOverride: "bebop",
+      filesUpdatedAt,
+      ...overrides,
+    });
+
+  it("refreshes remote fields and keeps local install state", () => {
+    seed([installed()], { other: [installed()] });
+
+    usePersistedStore
+      .getState()
+      .refreshModMetadata("1", makeDto("1", { filesUpdatedAt }));
+
+    const mod = usePersistedStore.getState().localMods[0];
+    expect(mod.name).toBe("Fresh 1");
+    expect(mod.description).toBe("fresh description");
+    expect(mod.author).toBe("fresh author");
+    expect(mod.likes).toBe(42);
+    expect(mod.tags).toEqual(["fresh"]);
+
+    expect(mod.status).toBe(ModStatus.Installed);
+    expect(mod.installedVpks).toEqual(["pak01_dir.vpk"]);
+    expect(mod.installedFileTree?.files[0].name).toBe("a.vpk");
+    expect(mod.installOrder).toBe(3);
+    expect(mod.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(mod.selectedDownloads?.[0].name).toBe("a.zip");
+    expect(mod.activeVariantArchive).toBe("a.zip");
+    expect(mod.heroOverride).toBe("bebop");
+  });
+
+  it("mirrors into every profile", () => {
+    seed([installed()], { other: [installed()] });
+
+    usePersistedStore
+      .getState()
+      .refreshModMetadata("1", makeDto("1", { filesUpdatedAt }));
+
+    expect(activeProfileMods()).toEqual(usePersistedStore.getState().localMods);
+    expect(profileMods("other")[0].name).toBe("Fresh 1");
+  });
+
+  it("does not erase fields the dto leaves out", () => {
+    seed([installed({ audioUrl: "https://example.test/preview.mp3" })]);
+
+    usePersistedStore
+      .getState()
+      .refreshModMetadata("1", makeDto("1", { filesUpdatedAt }));
+
+    expect(usePersistedStore.getState().localMods[0].audioUrl).toBe(
+      "https://example.test/preview.mp3",
+    );
+  });
+
+  it("keeps the detected hero when the files did not change", () => {
+    seed([installed()]);
+
+    usePersistedStore.getState().refreshModMetadata(
+      "1",
+      makeDto("1", {
+        filesUpdatedAt: new Date(filesUpdatedAt.toISOString()),
+      }),
+    );
+
+    const mod = usePersistedStore.getState().localMods[0];
+    expect(mod.detectedHero).toBe("abrams");
+    expect(mod.usesCriticalPaths).toBe(true);
+  });
+
+  it("clears the detected hero when the files changed", () => {
+    seed([installed()]);
+
+    usePersistedStore.getState().refreshModMetadata(
+      "1",
+      makeDto("1", {
+        filesUpdatedAt: new Date("2026-03-01T00:00:00.000Z"),
+      }),
+    );
+
+    const mod = usePersistedStore.getState().localMods[0];
+    expect(mod.detectedHero).toBeUndefined();
+    expect(mod.usesCriticalPaths).toBeUndefined();
+    expect(mod.heroOverride).toBe("bebop");
   });
 });
 

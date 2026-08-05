@@ -63,6 +63,7 @@ export type ModsState = {
     downloads: ModDownloadItem[],
   ) => void;
   setModDownloads: (remoteId: string, downloads: ModDownloadItem[]) => void;
+  refreshModMetadata: (remoteId: string, mod: ModDto) => void;
   setActiveVariantArchive: (remoteId: string, archiveName: string) => void;
   getModProgress: (remoteId: string) => ModProgress | undefined;
   setAnalysisResult: (result: AnalyzeAddonsResult | null) => void;
@@ -89,6 +90,9 @@ export type ModsState = {
 
 export const modsDeepMergeKeys =
   [] as const satisfies readonly (keyof ModsState)[];
+
+const fileStamp = (value: Date | null) =>
+  value === null ? null : new Date(value).getTime();
 
 const withMirrorInvariant = (slice: ModsState, get: () => State): ModsState => {
   const wrapped: Record<string, unknown> = { ...slice };
@@ -425,6 +429,35 @@ const createBaseModsSlice: StateCreator<State, [], [], ModsState> = (
         );
 
       return applyToModsAndActiveProfile(state, updateMods);
+    }),
+
+  refreshModMetadata: (remoteId: string, mod: ModDto) =>
+    set((state) => {
+      const updateMods = (mods: LocalMod[]) =>
+        mods.map((candidate) => {
+          if (candidate.remoteId !== remoteId) {
+            return candidate;
+          }
+
+          // Spreading the whole DTO keeps every remote field current without a
+          // hand-maintained list that would silently drift; LocalMod's own
+          // fields survive because ModDto has no keys for them.
+          const next: LocalMod = { ...candidate, ...mod };
+
+          // New files mean the cached hero describes the old ones, and
+          // `undefined` is the sentinel useHeroDetection rescans on.
+          if (
+            fileStamp(candidate.filesUpdatedAt) !==
+            fileStamp(mod.filesUpdatedAt)
+          ) {
+            next.detectedHero = undefined;
+            next.usesCriticalPaths = undefined;
+          }
+
+          return next;
+        });
+
+      return applyToModsAndAllProfiles(state, updateMods);
     }),
 
   setActiveVariantArchive: (remoteId: string, archiveName: string) =>

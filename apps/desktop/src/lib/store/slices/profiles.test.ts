@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, mock } from "bun:test";
+import type { ModDto } from "@deadlock-mods/shared";
 import type { LocalMod } from "@/types/mods";
 import type { ModProfile, ProfileId } from "@/types/profiles";
 
@@ -102,6 +103,60 @@ const seed = (
 
 const defaultMods = () =>
   usePersistedStore.getState().profiles[profileId("default")].mods;
+
+describe("applyImportInstalledModsToProfile", () => {
+  it("prefers the fetched dto for remote fields and the stale copy for install state", () => {
+    seed("default", {
+      default: [
+        makeMod("shared", {
+          name: "Stale name",
+          author: "Stale author",
+          likes: 1,
+          selectedDownloads: [
+            { url: "https://example.test/a.zip", name: "a.zip", size: 1 },
+          ],
+          heroOverride: "bebop",
+        }),
+      ],
+    });
+
+    usePersistedStore.getState().applyImportInstalledModsToProfile(
+      profileId("default"),
+      [
+        {
+          modId: "shared",
+          modName: "Fresh name",
+          installedVpks: ["pak04_dir.vpk"],
+        },
+      ],
+      new Map([
+        [
+          "shared",
+          {
+            id: "mod_shared",
+            remoteId: "shared",
+            name: "Fresh name",
+            author: "Fresh author",
+            likes: 99,
+          } as ModDto,
+        ],
+      ]),
+    );
+
+    const mod = defaultMods()[0];
+    expect(mod.name).toBe("Fresh name");
+    expect(mod.author).toBe("Fresh author");
+    expect(mod.likes).toBe(99);
+
+    expect(mod.status).toBe(ModStatus.Installed);
+    expect(mod.installedVpks).toEqual(["pak04_dir.vpk"]);
+    expect(mod.installOrder).toBe(3);
+    expect(mod.downloadedAt).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+    expect(mod.selectedDownloads?.[0].name).toBe("a.zip");
+    expect(mod.heroOverride).toBe("bebop");
+    expect(usePersistedStore.getState().localMods[0]).toEqual(mod);
+  });
+});
 
 describe("deleteProfile", () => {
   beforeEach(() => {

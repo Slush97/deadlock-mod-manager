@@ -491,8 +491,11 @@ export const createProfilesSlice: StateCreator<
             : nextLocalMods[existingLocalIndex];
         const baseMod = existingProfileMod ?? existingLocalMod;
 
+        // The stale copy only contributes install state; every remote field
+        // comes from the freshly fetched DTO.
         const nextMod: LocalMod = {
-          ...(baseMod ?? modData),
+          ...baseMod,
+          ...modData,
           downloadedAt: baseMod?.downloadedAt ?? now,
           status: ModStatus.Installed,
           installedVpks: installedMod.installedVpks,

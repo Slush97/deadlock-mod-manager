@@ -33,6 +33,9 @@ export const useBatchUpdate = () => {
     setInstalledVpks,
     setModStatus,
     refreshDownloadedAt,
+    refreshModMetadata,
+    setModDownloads,
+    setActiveVariantArchive,
     setSelectedDownloads: setStoreSelectedDownloads,
     localMods,
     backupEnabled,
@@ -189,6 +192,8 @@ export const useBatchUpdate = () => {
         );
 
         if (updatableMod) {
+          refreshModMetadata(installedModInfo.modId, updatableMod.mod);
+          setModDownloads(installedModInfo.modId, updatableMod.downloads);
           setInstalledVpks(
             installedModInfo.modId,
             installedModInfo.installedVpks,
@@ -197,6 +202,13 @@ export const useBatchUpdate = () => {
           setStoreSelectedDownloads(
             installedModInfo.modId,
             updatableMod.selectedDownloads,
+          );
+          // Nothing else sets this on the batch path: the listener that
+          // normally does is gated on pendingDownloads, which batch updates
+          // never populate.
+          setActiveVariantArchive(
+            installedModInfo.modId,
+            updatableMod.selectedDownloads.map((d) => d.name).join(","),
           );
           setModStatus(installedModInfo.modId, ModStatus.Installed);
           refreshDownloadedAt(installedModInfo.modId);
